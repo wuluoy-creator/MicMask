@@ -36,6 +36,71 @@ internal class RvcQueueValley {
     }
 }
 
+/** Returns excess playout delay by shortening only a verified silent prefix. One instance per mixer. */
+internal class RvcOutputLatency(private val frameSamples: Int) {
+    private val valley = RvcQueueValley()
+    private val recentLateness = IntArray(4)
+    private var nextGap = 0
+    private var gapCount = 0
+    private var block = 0
+    private var generation = -1
+    private var lastWritten = -1L
+    private var lastWriteNs = Long.MIN_VALUE
+    private var trimAfterNs = Long.MIN_VALUE
+
+    var valleySamples = -1; private set
+    var reserveSamples = 0; private set
+
+    /** Both mixer paths consume one 10 ms frame per tick. Measure output arrival cadence at those same ticks. */
+    fun observe(nowNs: Long, queued: Int, written: Long, playing: Boolean, underrun: Boolean,
+                blockSamples: Int, voiceGeneration: Int) {
+        if (block != blockSamples || generation != voiceGeneration) {
+            block = blockSamples
+            generation = voiceGeneration
+            valley.reset()
+            recentLateness.fill(0)
+            nextGap = 0
+            gapCount = 0
+            lastWritten = written
+            lastWriteNs = Long.MIN_VALUE
+            trimAfterNs = Long.MIN_VALUE
+        }
+        if (written != lastWritten) {
+            if (lastWriteNs != Long.MIN_VALUE) {
+                recentLateness[nextGap] = lateSamples(nowNs - lastWriteNs)
+                nextGap = (nextGap + 1) % recentLateness.size
+                gapCount = minOf(gapCount + 1, recentLateness.size)
+            }
+            lastWriteNs = nowNs
+            lastWritten = written
+        }
+        if (underrun) trimAfterNs = nowNs + 2_000_000_000L
+        valleySamples = valley.observe(nowNs, queued, playing)
+        val currentLateness = if (lastWriteNs == Long.MIN_VALUE) 0 else lateSamples(nowNs - lastWriteNs)
+        reserveSamples = 10 * frameSamples + maxOf(currentLateness, recentLateness.max())
+    }
+
+    private fun lateSamples(gapNs: Long): Int {
+        val ticks = (gapNs + 9_999_999L) / 10_000_000L
+        return (ticks * frameSamples - block).coerceIn(0L, block.toLong()).toInt()
+    }
+
+    fun trim(ring: ShortRing, nowNs: Long, queued: Int, maxDrop: Int = 4 * frameSamples): Int {
+        if (block <= 0 || gapCount < 2 || nowNs < trimAfterNs || valleySamples < reserveSamples + 3 * frameSamples) return 0
+        val want = minOf(maxDrop, valleySamples - reserveSamples)
+        if (want < frameSamples) return 0
+        // Leave at least 80 ms of proven silence at the head, including before the next word.
+        val retain = 8 * frameSamples
+        val removed = ring.trimSilentPrefix(maxOf(retain, queued - want), want, frameSamples, retainZeros = retain)
+        if (removed > 0) {
+            valley.trimmed(removed)
+            valleySamples -= removed
+            trimAfterNs = nowNs + 200_000_000L
+        }
+        return removed
+    }
+}
+
 /** One consumer, one live session. All lengths are mono PCM samples at the consumer's sample rate. */
 internal class RvcPlayout {
     var primed = false; private set

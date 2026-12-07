@@ -314,12 +314,12 @@ class InjectorService : Binder {
                     reply?.writeString(err)
                     return true
                 }
-                TX_LIVE_MODELS -> {
+                TX_LIVE_MODELS -> synchronized(modelTransferLock) {
                     val n = data.readInt().coerceIn(0, 16)
                     val got = ArrayList<String>()
-                    // 换音色时合成器整套换掉：上一个音色多出来的档位不能留着参与测速
+                    // 整套音色收齐后再发布，复制失败时保留上次的模型映射。
                     val oldSynth = models.filterKeys { it.contains("_stream") }.mapValues { it.value.absolutePath }
-                    models.keys.filter { it.contains("_stream") }.forEach { models.remove(it) }
+                    val nextModels = models.filterKeys { !it.contains("_stream") }.toMutableMap()
                     repeat(n) {
                         val name = data.readString() ?: ""
                         val pfd = data.readFileDescriptor()
@@ -327,19 +327,23 @@ class InjectorService : Binder {
                             // shell 读不了 App 私有目录（/proc/self/fd 重开也被 SELinux 拒），拷到 shell 自己的目录
                             val size = pfd.statSize
                             android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                                if (name.contains("_stream")) {
+                                    val t0 = System.currentTimeMillis()
+                                    val entry = StreamModelCache.store(File(MODEL_DIR), name, input, size)
+                                    nextModels[name] = entry.file
+                                    slog('I', "RVC_MODEL_CACHE file=$name sha256=${entry.sha256} reused=${entry.reused} size=$size elapsedMs=${System.currentTimeMillis() - t0}")
+                                    return@use
+                                }
                                 val ch = input.channel
                                 // 自定义模型原子替换后 inode 会变，即使新旧大小和抽样内容相同。
                                 val sourceId = if (name == ModelStore.HUBERT || name == ModelStore.RMVPE) android.system.Os.fstat(input.fd).let {
                                     "${it.st_dev}:${it.st_ino}:${it.st_ctime}:${it.st_mtime}:$size"
                                 } else null
-                                // 合成器按内容分目录存（s_<抽样校验>），每个音色一份、修改时间不变：
-                                // .ort 缓存和测速结果都能跨音色复用（之前所有音色共用一个文件名，切一次就全部失效重建）
-                                val dir = if (name.contains("_stream")) java.io.File(MODEL_DIR, "s_" + java.lang.Long.toHexString(sampleCrc(ch, size)) + "_" + size) else java.io.File(MODEL_DIR)
-                                val dst = java.io.File(dir, name)
+                                val dir = File(MODEL_DIR)
+                                val dst = File(dir, name)
                                 val stamp = sourceId?.let { File(dir, "$name.source") }
                                 val same = dst.isFile && dst.length() == size && when {
                                     stamp != null -> runCatching { stamp.readText() }.getOrNull() == sourceId
-                                    name.contains("_stream") -> true
                                     else -> sampleCrc(ch, size) == java.io.RandomAccessFile(dst, "r").use { sampleCrc(it.channel, size) }
                                 }
                                 if (!same) {
@@ -351,18 +355,18 @@ class InjectorService : Binder {
                                         check(copied == size) { "模型 $name 复制不完整" }
                                     }
                                     // 基础模型（HuBERT/RMVPE）内容变了才整个重建引擎。
-                                    if (!name.contains("_stream") && synchronized(loadedNames) { name in loadedNames }) rebuildEngine = true
+                                    if (synchronized(loadedNames) { name in loadedNames }) rebuildEngine = true
                                     if (stamp != null) writeAtomic(stamp) { it.writeText(sourceId) }
                                     slog('I', "拷贝模型 $name ${size shr 20}MB 用时 ${System.currentTimeMillis() - t0}ms")
                                 }
-                                if (dir.name.startsWith("s_")) dir.setLastModified(System.currentTimeMillis())
-                                models[name] = dst
+                                nextModels[name] = dst
                             }
                             got += name
                         }
                     }
-                    // 合成器换了（文件不同，哪怕名字一样，或 流式↔兼容）：标记，下次启动推理时先丢掉旧合成器会话
-                    val newSynth = models.filterKeys { it.contains("_stream") }.mapValues { it.value.absolutePath }
+                    // 合成器或索引的完整内容变了，下次启动时先丢掉旧合成器会话。
+                    val newSynth = nextModels.filterKeys { it.contains("_stream") }.mapValues { it.value.absolutePath }
+                    models = nextModels
                     if (newSynth != oldSynth && engine != null) synthDirty = true
                     if (newSynth != oldSynth) clearSessionTier("换了音色")
                     pruneSynthDirs()
@@ -1391,7 +1395,8 @@ class InjectorService : Binder {
             ?.sortedByDescending { it.lastModified() }?.drop(7)?.forEach { it.deleteRecursively(); slog('I', "清理旧音色缓存 ${it.name}") }
         java.io.File(root, ".ortcache").listFiles()?.filter { it.name.contains("_stream") }?.forEach { it.delete() }
     }
-    private val models = java.util.concurrent.ConcurrentHashMap<String, java.io.File>()
+    private val modelTransferLock = Any()
+    @Volatile private var models: Map<String, File> = emptyMap()
     @Volatile private var engine: com.taocrypt.micmask.LiveRvc? = null
     @Volatile private var engineState = ""
     /** 引擎每次真正跑起来（模型加载完、开始推理）+1；App 据此判断「换音色」是否已生效 */
@@ -1926,8 +1931,6 @@ class InjectorService : Binder {
     @Volatile private var tierPrimeMs = 0
     /** after-211：AI 实时（非 PR #3 播放器）预缓冲自适应——连续 20 s 无断流收 60 ms，断流放回 120 ms；下限 max(220, 块长×0.6) */
     private var primeAdaptNs = 0L
-    /** after-alpha.4：静音段慢收回的目标谷底（输出缓冲锯齿的最低点） */
-    private val SLOW_VALLEY_MS = 150
     private val micRing = ShortRing(SR * 3)
     private val outRing = ShortRing(SR * 3)
     /** 目标开麦（其他应用录音数 0 → ≥1）的时刻，看门狗线程置、liveLoop 取走处理；0 = 无（2.1.1：按住说话开头的旧积压裁剪） */
@@ -1939,8 +1942,6 @@ class InjectorService : Binder {
     /** AI 输出里最近一次出现人声的时刻；峰值约 -30 dBFS 以上算有声 */
     @Volatile private var lastVoicedNs = 0L
     private val VOICED_PEAK = 1000
-    /** after-211：积压裁剪时视为「安静」的峰值上限（约 -40 dBFS，远低于有声判定 VOICED_PEAK ≈ -30 dBFS） */
-    private val QUIET_TRIM_PEAK = 330
     @Volatile private var underruns = 0L
     // ---- 2.1.4-alpha.2（快手隔字吞 F1）：目标录音窗口小结（只在看门狗线程里读写；slowApps 线程安全，状态行读）
     private val slowApps = SlowAppTracker()
@@ -2979,29 +2980,13 @@ class InjectorService : Binder {
             val declickN = SR / 200
             val rampIn = FloatArray(hop) { i -> (0.5 - 0.5 * Math.cos(Math.PI * (i + 0.5) / hop)).toFloat() }
             var lastExt = 0f; var fadeInNext = false
-            // 目标开麦裁掉旧积压后，下一帧开头 5 ms 从上一样本平滑接过去（裁剪处前后两段不连续）
-            var joinNext = false
-            // 2.1.4-alpha.2 A2：开麦前近 1 s 全是静音输出时，开麦裁剪改用积极口径（谷底拉到预缓冲一半、≥150 ms）；
-            // 积极裁剪后 2 s 内断流 → 本次变声改回原口径（弱机保护）
+            // 开麦时可多裁一点已确认的静音。2 s 内断流则在本次变声关闭这一步。
             var openAggrNs = 0L; var openAggrOff = false
             val tapBuf = ShortArray(hop)
             var statT = System.nanoTime(); var rdMax = 0L; var wrMax = 0L; var obMin = Int.MAX_VALUE; var obMax = 0
             var lastUnder = 0L; var lastRec = -1; var liveDrop0 = liveDropSamples
-            // 输出积压裁剪（alpha.9）：当前 1 s 窗口内 / 上一个完整窗口的输出缓冲最小值（-1 = 还没有完整窗口）
-            var trimWinMin = Int.MAX_VALUE; var trimLastMin = -1; var trimWinT = System.nanoTime()
-            var trimZeroLogNs = 0L; var lastQuietTrim = false
-            var slowTrimNs = 0L   // after-alpha.4：静音段慢收回预缓冲，每 3 s 最多一次
-            /** after-211：先裁纯 0；裁不动再按 10 ms 帧裁峰值 ≤ -40 dBFS 的底噪段（AI 静音块常是底噪，不是纯 0） */
-            fun trimQuietHead(keep: Int, maxDrop: Int): Int {
-                lastQuietTrim = false
-                val z = outRing.trimSilentPrefix(keep, maxDrop, hop)
-                if (z > 0) return z
-                val q = outRing.trimQuietPrefix(keep, maxDrop, hop, QUIET_TRIM_PEAK)
-                lastQuietTrim = q > 0
-                return q
-            }
             val rvcPlayout = RvcPlayout()
-            val rvcValley = RvcQueueValley()
+            val outputLatency = RvcOutputLatency(hop)
             var outTargetLogged = -1   // 2.1.4-alpha.1：RVC_OUT_TARGET 上次记录的播放目标（采样）
             var primed = false
             // 先攒够一段推理输出再开始播放。
@@ -3621,16 +3606,17 @@ class InjectorService : Binder {
                 liveFrames++
                 prime = SR * livePrimeMs / 1000
                 val bufferedAi = schedPr3 || profileKey != null
+                val blockMs = (tierPrimeMs - 80).coerceIn(0, outRing.capacity * 1000 / SR)
+                val blockSamples = blockMs * SR / 1000
                 val under: Boolean
                 val k: Int
                 if (bufferedAi) {
-                    val blockMs = (tierPrimeMs - 80).coerceIn(0, outRing.capacity * 1000 / SR)
                     val before = rvcPlayout.primed
                     val underBefore = rvcPlayout.underruns
                     val owner = engine?.takeIf { rvcPlayout.readSamples == 0L && profileKey != null &&
                         livePrimeMs == tierPrimeMs && !rebuildEngine && !synthDirty && engineState == "运行" }
                     val hold = owner?.measuredStartupHoldMs(blockMs) ?: 0
-                    k = rvcPlayout.read(outRing, ext, prime, blockMs * SR / 1000, engGen, hold, nowRd)
+                    k = rvcPlayout.read(outRing, ext, prime, blockSamples, engGen, hold, nowRd)
                     prime = rvcPlayout.targetSamples
                     if (prime != outTargetLogged) {
                         // 2.1.4-alpha.1：播放目标变化（断流补垫加深 / 稳定后回落 / 换档换音色）各记一条，变化次数受断流次数限制，不会刷屏
@@ -3671,98 +3657,29 @@ class InjectorService : Binder {
                         if (nv < livePrimeMs) { slog('I', "预缓冲自适应：20 s 无断流，${livePrimeMs}ms → ${nv}ms（下限 ${floor}ms）"); livePrimeMs = nv }
                     }
                 } else if (!primed) primeAdaptNs = 0L
-                // 积压超过「预缓冲 + 一块」就丢旧的回到预缓冲：启动时的积压不会一直挂着变成延迟（1.13 实测稳定在 0.7~1 s）
-                // alpha104：只在积压超 1 s 且最近 0.5 s 输出没有人声时才裁，裁掉的是静音而不是半句话
-                // alpha.6：阈值从「预缓冲 + 1 s」降到「预缓冲 + 一块」（至少 250 ms）。OnePlus 0.5 s 档 outBuf 长期 600–1150 ms，一直没到 1580 ms，多挂约半秒
-                // alpha.9：以前一超过「预缓冲 + 一块」就裁到刚好预缓冲。块是整块推进来的，缓冲本来就在「谷底 ~ 谷底 + 一块」之间锯齿，
-                // 刚推完一块时裁到预缓冲，下一块到来前只剩 预缓冲 − 块间隔（330 − 260 ≈ 70 ms），读麦稍一停顿就断流（TB323FU 22:11:43）。
-                // 现改为：只看「谷底」——完整 1 s 窗口里缓冲的最小值仍高于 预缓冲 + 余量，才算持续积压；裁掉的量 = 谷底 − 预缓冲，
-                // 即把谷底拉回预缓冲（平时谷底本来就在预缓冲以下），裁后至少留 预缓冲 + 余量。余量 = max(120 ms, 半块)
-                val blkS = maxOf(SR / 4, SR * (livePrimeMs - 80).coerceAtLeast(0) / 1000)
-                val trimJit = maxOf(SR * 120 / 1000, blkS / 2)
-                var obNow = outRing.size()
-                if (primed) trimWinMin = minOf(trimWinMin, obNow) else { trimWinMin = 0; trimLastMin = -1 }
-                if (nowRd - trimWinT >= 1_000_000_000L) {
-                    trimWinT = nowRd; trimLastMin = trimWinMin; trimWinMin = Int.MAX_VALUE
-                    // round7 N6：按近 1 s 谷底连续调读取速率，把谷底拉向预缓冲（代替每秒裁一刀）
-                }
-                val valley = if (bufferedAi) rvcValley.observe(nowRd, obNow, primed) else if (trimLastMin < 0) -1 else minOf(trimLastMin, trimWinMin)
-                // 目标开麦（按住说话 / 接通）：这一刻 outRing 里全是按下之前的旧音频（缓冲里的音频比现在晚 端到端 + 缓冲 ≈ 0.6 s 以上），
-                // 一次性裁掉多出来的部分，让按下后的第一句早点进对方录音。下限与静音段裁剪完全相同：把近 1 s 谷底拉回预缓冲，且至少留 预缓冲 + 余量，
-                // 不按人声与否、不要求谷底超过余量；谷底没高于预缓冲就不裁。检测晚于 0.5 s（看门狗被卡）或还没有完整 1 s 统计就不裁，避免裁到按下后的声音或在不明状态下裁
-                var joinArm = false
+                outputLatency.observe(nowRd, ob, outRing.writtenSamples, primed, under, blockSamples, engGen)
+                val valley = outputLatency.valleySamples
+                var removed = 0
                 val openEv = tgtOpenNs.getAndSet(0L)
                 if (openEv != 0L) {
-                    val late = (nowRd - openEv) / 1_000_000
-                    // 2.1.4-alpha.2 A2：开麦前近 1 s 输出全是静音（没有人声尖峰）且本次没触发弱机保护 → 积极口径：谷底拉到 max(150 ms, 预缓冲一半)；
-                    // 否则原口径（谷底拉回预缓冲，至少留 预缓冲 + 余量）
-                    val quietOk = !openAggrOff && System.nanoTime() - lastVoicedNs > TargetOpenRules.QUIET_BEFORE_MS * 1_000_000L
-                    val keep = TargetOpenRules.openKeep(obNow, valley, prime, trimJit, SR, quietOk)
-                    val qTgt = TargetOpenRules.quietTarget(prime, SR)
-                    val rule = if (quietOk) "积极口径：开麦前 1 s 全静音，谷底拉到 ${qTgt * 1000 / SR}ms（预缓冲一半，下限 ${TargetOpenRules.QUIET_KEEP_MIN_MS}ms）"
-                        else "原口径：预缓冲 ${livePrimeMs}ms + 余量 ${trimJit * 1000 / SR}ms" + if (openAggrOff) "，积极口径本次已关（弱机保护）" else ""
-                    val why = when {
-                        !primed -> "未在出声（预缓冲中），不裁"
-                        late > 500 -> "检测晚了 ${late}ms，不裁（避免裁到按下后的声音）"
-                        valley < 0 -> "还没有完整 1 s 的缓冲统计，不裁"
-                        keep >= obNow -> "近 1 s 谷底 ${valley * 1000 / SR}ms 已在下限；$rule"
-                        else -> null
-                    }
-                    if (why == null) {
-                        val removed = if (bufferedAi) trimQuietHead(keep, minOf(blkS, obNow - keep)) else outRing.trimTo(keep, obNow - keep)
-                        if (bufferedAi) rvcValley.trimmed(removed)
-                        joinArm = removed > 0
+                    // 保留开麦时的单次裁剪，仅在队首确有静音时使用相同的安全水位。
+                    val quietOk = !openAggrOff && nowRd - lastVoicedNs > TargetOpenRules.QUIET_BEFORE_MS * 1_000_000L
+                    val trimJit = maxOf(SR * 120 / 1000, blockSamples / 2)
+                    val keep = TargetOpenRules.openKeep(ob, valley, prime, trimJit, SR, quietOk)
+                    if (nowRd - openEv <= 500_000_000L && keep < ob) {
+                        removed = outputLatency.trim(outRing, nowRd, ob, minOf(8 * hop, ob - keep))
                         if (quietOk && removed > 0) openAggrNs = nowRd
-                        slog('I', "目标开麦：裁掉旧积压 ${removed * 1000 / SR}ms，剩 ${outRing.size() * 1000 / SR}ms（近 1 s 谷底 ${valley * 1000 / SR}ms；$rule）")
-                        trimLastMin = -1; trimWinMin = Int.MAX_VALUE; trimWinT = nowRd
-                        obNow = keep
-                    } else slog('I', "目标开麦：裁掉旧积压 0ms，剩 ${obNow * 1000 / SR}ms（$why）")
-                }
-                if (!joinArm && obNow > prime + blkS && valley > prime + trimJit && System.nanoTime() - lastVoicedNs > 500_000_000L) {
-                    val keep = maxOf(prime + trimJit, obNow - (valley - prime))
-                    if (keep < obNow) {
-                        val removed = if (bufferedAi) trimQuietHead(keep, minOf(blkS, obNow - keep)) else outRing.trimTo(keep, obNow - keep)
-                        if (bufferedAi) rvcValley.trimmed(removed)
-                        if (bufferedAi && removed > 0 && lastQuietTrim) joinArm = true                 // 裁的是底噪不是纯 0：下一帧平滑接上
-                        // after-211：开头不是安静段裁不动时，每 5 s 最多记一条（以前每 10 ms 一条「丢掉 0ms」刷屏）
-                        if (removed > 0 || nowRd - trimZeroLogNs >= 5_000_000_000L) {
-                            if (removed == 0) trimZeroLogNs = nowRd
-                            slog('I', "输出积压过多（静音段）：近 1 s 谷底 ${valley * 1000 / SR}ms > 预缓冲 ${livePrimeMs}ms + 余量 ${trimJit * 1000 / SR}ms，" +
-                                "丢掉 ${removed * 1000 / SR}ms${if (bufferedAi && removed > 0 && lastQuietTrim) "（底噪段）" else ""}，剩 ${outRing.size() * 1000 / SR}ms" +
-                                (if (removed == 0) "（开头是人声，等安静段再裁，5 s 内不再重复记录）" else ""))
-                        }
-                        if (removed > 0) { trimLastMin = -1; trimWinMin = Int.MAX_VALUE; trimWinT = nowRd }
                     }
+                    slog('I', "目标开麦：裁掉旧积压 ${removed * 1000 / SR}ms，剩 ${outRing.size() * 1000 / SR}ms")
                 }
-                // after-alpha.4：块是整块推进来的，缓冲在「谷底 ~ 谷底 + 一块」间锯齿。开局预缓冲凑满那一刻若恰好又到了一块，
-                // 谷底就多挂一整块且一直保持，所以每次开启延迟差约一块（vivo V2329A 300 ms 档、预缓冲 380 ms：同一版本有的场次谷底 80–120 ms，
-                // 有的 280–410 ms）。上面的裁剪要谷底超出预缓冲才动手，管不到这种情况。这里在静音段把谷底慢慢收回到 SLOW_VALLEY_MS：
-                // 谷底高出它 30 ms 以上才动，每 1 s 最多一次、每次最多 80 ms，裁的量不超过 谷底 − 目标（裁后谷底不低于目标），只裁安静段。
-                // 目标谷底 150 ms：谷底 80–100 ms 跑 50 s 后目标开麦时断流过一次，不往更低收。
-                // alpha.5 实测（V2329A 11:33）：200 ms 目标、每 3 s 60 ms 且裁后缓冲须≥预缓冲，一场 6–8 s 只收回 60–120 ms，谷底仍在 250–300 ms，太慢
-                else if (!joinArm && primed && valley >= 0 && valley > SR * (SLOW_VALLEY_MS + 30) / 1000 &&
-                    System.nanoTime() - lastVoicedNs > 500_000_000L && nowRd - slowTrimNs >= 1_000_000_000L) {
-                    slowTrimNs = nowRd
-                    val keep = obNow - minOf(valley - SR * SLOW_VALLEY_MS / 1000, SR * 80 / 1000)
-                    if (keep < obNow) {
-                        val removed = if (bufferedAi) trimQuietHead(keep, obNow - keep) else outRing.trimTo(keep, obNow - keep)
-                        if (bufferedAi) rvcValley.trimmed(removed)
-                        if (bufferedAi && removed > 0 && lastQuietTrim) joinArm = true
-                        if (removed > 0) {
-                            slog('I', "输出缓冲收回：近 1 s 谷底 ${valley * 1000 / SR}ms 高于目标 ${SLOW_VALLEY_MS}ms（预缓冲 ${livePrimeMs}ms），静音段丢掉 ${removed * 1000 / SR}ms，剩 ${outRing.size() * 1000 / SR}ms")
-                            trimLastMin = -1; trimWinMin = Int.MAX_VALUE; trimWinT = nowRd
-                        }
-                    }
+                if (removed == 0) {
+                    removed = outputLatency.trim(outRing, nowRd, ob)
+                    if (removed > 0) slog('I', "输出缓冲收回：近 1 s 谷底 ${valley * 1000 / SR}ms，保留水位 ${outputLatency.reserveSamples * 1000 / SR}ms，" +
+                        "裁掉队首静音 ${removed * 1000 / SR}ms，剩 ${outRing.size() * 1000 / SR}ms")
                 }
                 var pk = 0
                 for (i in 0 until hop) { outBuf[i] = if (i < k) ext[i] / 32768f else 0f; if (i < k) pk = maxOf(pk, kotlin.math.abs(ext[i].toInt())) }
                 if (fadeInNext && k > 0) { for (i in 0 until k) outBuf[i] *= rampIn[i]; fadeInNext = false }
-                if (joinNext && k > 0) {
-                    val n = minOf(k, declickN)
-                    for (j in 0 until n) { val a = (j + 1f) / (n + 1); outBuf[j] = lastExt * (1f - a) + outBuf[j] * a }
-                    joinNext = false
-                }
-                if (joinArm) joinNext = true
                 if (k < hop) {
                     val a = if (k > 0) outBuf[k - 1] else lastExt
                     if (a != 0f) { val n = minOf(hop - k, declickN); for (j in 0 until n) outBuf[k + j] = a * (n - 1 - j) / n }

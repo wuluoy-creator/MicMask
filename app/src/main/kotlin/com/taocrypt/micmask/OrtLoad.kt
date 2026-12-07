@@ -16,16 +16,20 @@ import java.nio.channels.FileChannel
 object OrtLoad {
     private const val DIR = ".ortcache"
     // ORT requires both the options and any directly mapped model bytes to outlive their session.
-    private class Inputs(val options: OrtSession.SessionOptions, val modelBytes: ByteBuffer?)
+    private class Inputs(val options: OrtSession.SessionOptions, val modelBytes: ByteBuffer?, val source: File)
     private val keep = java.util.WeakHashMap<OrtSession, Inputs>()
 
-    private fun open(options: OrtSession.SessionOptions, modelBytes: ByteBuffer? = null, create: (OrtSession.SessionOptions) -> OrtSession): OrtSession =
+    private fun open(options: OrtSession.SessionOptions, source: File, modelBytes: ByteBuffer? = null,
+                     create: (OrtSession.SessionOptions) -> OrtSession): OrtSession =
         try {
-            create(options).also { session -> synchronized(keep) { keep[session] = Inputs(options, modelBytes) } }
+            create(options).also { session -> synchronized(keep) { keep[session] = Inputs(options, modelBytes, source) } }
         } catch (t: Throwable) {
             options.close()
             throw t
         }
+
+    /** Original ONNX source of the session, including sessions reopened from an optimized ORT cache. */
+    internal fun sourceOf(session: OrtSession): File? = synchronized(keep) { keep[session]?.source }
 
     internal fun OrtSession.closeOwned() {
         close()
@@ -33,7 +37,7 @@ object OrtLoad {
     }
 
     fun create(env: OrtEnvironment, path: String, mk: () -> OrtSession.SessionOptions) =
-        open(mk()) { env.createSession(path, it) }
+        open(mk(), File(path)) { env.createSession(path, it) }
 
     private fun ver() = runCatching { OrtEnvironment.getEnvironment().version }.getOrDefault("x").replace(Regex("[^0-9A-Za-z.]"), "")
     private fun cacheOf(f: File) = File(File(f.parentFile, DIR), "${f.name}.${f.length()}.${f.lastModified()}.v${ver()}.ort")
@@ -50,7 +54,7 @@ object OrtLoad {
             val t = System.nanoTime()
             val s = runCatching {
                 val buf = RandomAccessFile(c, "r").use { it.channel.map(FileChannel.MapMode.READ_ONLY, 0, it.length()) }
-                open(mk(), buf) { options ->
+                open(mk(), f, buf) { options ->
                     options.addConfigEntry("session.use_ort_model_bytes_directly", "1")
                     options.addConfigEntry("session.use_ort_model_bytes_for_initializers", "1")
                     env.createSession(buf, options)
@@ -65,7 +69,7 @@ object OrtLoad {
         val canSave = runCatching { dir!!.mkdirs(); dir.isDirectory && dir.canWrite() }.getOrDefault(false)
         if (canSave) cleanup(f, dir!!)
         val s = runCatching {
-            open(mk()) { options ->
+            open(mk(), f) { options ->
                 if (canSave) {
                     options.setOptimizedModelFilePath(tmp.absolutePath)
                     options.addConfigEntry("session.save_model_format", "ORT")

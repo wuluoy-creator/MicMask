@@ -18,6 +18,7 @@ import micmask.core.PostFxSettings
 import micmask.core.Resampler
 import micmask.core.Rmvpe
 import com.taocrypt.micmask.inject.MicInjector
+import com.taocrypt.micmask.inject.StreamModelCache
 import java.io.File
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
@@ -497,10 +498,19 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var indexRate = 0.3f
     /** 无声段保护（RVC protect，2.1.1-alpha.27）：检索开启时，清音帧（f0=0）按此比例保留检索后特征、其余用原特征；0.5 = 关闭。即时生效 */
     @Volatile var protect = 0.33f
-    @Volatile private var index: micmask.core.FaissIvfIndex? = null
+    private class LoadedIndex(val data: micmask.core.FaissIvfIndex, val source: File)
+    @Volatile private var index: LoadedIndex? = null
     private fun loadIndex(dim: Int) = (open(ModelStore.LIVE_INDEX) as? File)?.let { file ->
-        runCatching { micmask.core.FaissIvfIndex.load(file, dim) }
+        runCatching { LoadedIndex(micmask.core.FaissIvfIndex.load(file, dim), file) }
             .onFailure { L.w("live 检索索引已跳过：${it.message}") }.getOrNull()
+    }
+
+    /** 记录当前会话的来源，以便识别复用会话和换音色时实际生效的权重。 */
+    private fun logActiveModels() {
+        val source = netG?.let(OrtLoad::sourceOf) ?: return
+        val sha256 = StreamModelCache.fingerprint(source) ?: return
+        val indexSha256 = StreamModelCache.fingerprint(index?.source) ?: "-"
+        L.i("RVC_MODEL_ACTIVE model=${source.name} sha256=$sha256 indexSha256=$indexSha256 backend=${voc?.kind ?: "ORT"}")
     }
     @Volatile private var hubNpuNote = ""
     /** 推理绑大核（ai_pin，默认开）：无测速配置的非天玑机型按 alpha.27 绑大核；测速时允许比较较快核心 / 分阶段绑核 */
@@ -651,10 +661,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
 
     private val history = CaptureWindow(WIN48)
     private var fresh = 0
-    private var prevTail: FloatArray? = null
+    private val overlap = RvcOverlap(XF_FR * UPP, SR / 200)
     private val decimator = LiveDecimator()
     private val streamMel = Mel.Sliding()
-    private val fadeIn = FloatArray(XF_FR * UPP) { i -> (0.5 - 0.5 * cos(PI * (i + 0.5) / (XF_FR * UPP))).toFloat() }
 
     /** 选择缓存键：模型文件 + 系统指纹 + ORT 版本 + CPU 拓扑 + 设置。v4 起不含 versionCode（升级 App 不再重测；改选择口径时手动改 v 号） */
     private fun pickKey() = (NETG_FILES + listOf(ModelStore.HUBERT, ModelStore.RMVPE, ModelStore.LIVE_INDEX)).joinToString(",") { n ->
@@ -945,7 +954,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         prepareFeatures(embOf(netG!!))
         index = null   // round7 N2：先放掉旧索引（约 30 MB）再读新的，避免两份同时在堆里
         index = loadIndex(emb)
-        index?.let { L.i("live 检索索引：${it.ntotal} 条 × ${it.d} 维，${it.nlist} 簇，比例 $indexRate") }
+        index?.data?.let { L.i("live 检索索引：${it.ntotal} 条 × ${it.d} 维，${it.nlist} 簇，比例 $indexRate") }
         L.i("live 特征维度 $emb（${if (emb == 256) "RVC v1" else "RVC v2"}）${if (compatOf(netG!!) != null) " 兼容模式" else ""}")
         hubNpuNote = ""
         if (hubWant && !hubertNpu) runCatching { featMs = tryNpuHubert(featMs) }.onFailure { L.e("live NPU HuBERT 失败，留在 CPU", it) }
@@ -1244,6 +1253,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                         L.i("RVC_TIER_TRIAL action=TRY tier=$tier fromMs=${BLOCK * 10} toMs=${(next.frames - XF_FR) * 10} standardAudioMsPerSecond=${before.audioMsPerSecond} ${evidence.line()}")
                     } else retired = old
                     netG = next.session; voc = next.split; LEN = next.frames; curName = next.name
+                    logActiveModels()
                     if (restore) heldStandard = null else prepared = null
                     temporaryTier = !restore
                     bindHintPools(next.hints)
@@ -1297,18 +1307,20 @@ class LiveRvc(private val open0: (String) -> Any?) {
         startT = System.nanoTime(); synchronized(trouble) { trouble.clear() }
         // 上次运行高级 0.25s 跟不上退回了标准：重新开始时恢复
         if (tier == 3 && LEN == 35 && CUT == 0 && netG != null) { CUT = 5; L.i("live 高级 0.25s：恢复每步 ${BLOCK * 10}ms"); onConfig?.invoke(BLOCK * 10) }
-        history.clear(); fresh = 0; sinceSub = 0; dnFresh = true; tgIn.reset(); tgOut.reset(); prevTail = null; dropped = 0; gated = 0; blkSeq = 0; synchronized(this) { wWork.clear(); wFeat.clear(); wSyn.clear(); wLag.clear(); stFeat.clear(); stSyn.clear(); stLag.clear(); stPre.clear(); stDec.clear(); nBlocks = 0; nOver = 0
+        history.clear(); fresh = 0; sinceSub = 0; dnFresh = true; tgIn.reset(); tgOut.reset(); dropped = 0; gated = 0; blkSeq = 0; synchronized(this) { wWork.clear(); wFeat.clear(); wSyn.clear(); wLag.clear(); stFeat.clear(); stSyn.clear(); stLag.clear(); stPre.clear(); stDec.clear(); nBlocks = 0; nOver = 0
             stQueue.clear(); stWait.clear(); stLagIn.clear(); stCapDrops = 0; stCapMs = 0; capDrops = 0; capDroppedSamples = 0
             stSilMs = 0; silenceTrimmedSamples = 0; admitDrops = 0; wAdm.clear(); twDrop0 = 0; twGated0 = 0 }
         runStartNs = System.nanoTime()
+        logActiveModels()
         // alpha.31：一行记下本次实际生效的调度（反馈日志一眼看清走的是哪条路径）
         L.i("RVC_SCHED 调度方式=${RvcSched.pathLabel(adaptiveCpu)}${if (profile != null && !schedPr3) "（有测速配置）" else ""} 积压处理=${RvcBacklog.label(backlogMode)} " +
             "ADPF=${RvcAdpf.label(adpfTight)} 绑核=${if (pinCores.isNotEmpty()) "大核 cpu${pinCores.joinToString(",")}" else if (profile != null) "测速配置 ${profile?.placement}" else "系统调度"} " +
             "NPU退NEON=${if (npuGreyNeon) "开" else "关"} 块长=${BLOCK * 10}ms 线程=$effF/$effS${if (serial) " 串行" else ""} " +
-            "平台=${if (CpuPin.mediaTek) "天玑" else "非天玑"} 在途上限=${if (adaptiveCpu) "3（排队等名额）" else "2–3（满则丢块，alpha.27）"}")
+            "平台=${if (CpuPin.mediaTek) "天玑" else "非天玑"} 在途上限=${if (adaptiveCpu) "3（排队等名额）" else "2–3（低积压时短等，超时丢块）"}")
         spk.reset(); focus?.reset()
         synExec.execute {
             outGain = 1f
+            overlap.reset()
             postFx.reset()
             hint.start(affinity.stageTids, activeHintHelpers(), RvcAdpf.targetNs(BLOCK * 10, adpfTight), RvcAdpf.label(adpfTight))
         }
@@ -1582,6 +1594,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 synExec.execute {
                     val os = netG; val ov = voc
                     netG = ns; voc = earlyVoc; curName = pick; noB50Logged = false
+                    overlap.keepFullFade()
+                    logActiveModels()
                     if (previousVoiceStandard != null) temporaryTier = false
                     resumedTier = false; trialEvidence = null
                     discardStandard(); originalStandard = null; tierTrial.reset()
@@ -1605,7 +1619,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             }
             awaitNativeWork { done.await() }
             runCatching { oldV?.close() }; runCatching { oldS?.closeOwned() }; runCatching { oldHub?.closeOwned() }
-            if (index != null) L.i("live 检索索引：${ix?.ntotal} 条 × ${ix?.d} 维，${ix?.nlist} 簇，比例 $indexRate")
+            index?.data?.let { L.i("live 检索索引：${it.ntotal} 条 × ${it.d} 维，${it.nlist} 簇，比例 $indexRate") }
             L.i("live 特征维度 $emb（${if (emb == 256) "RVC v1" else "RVC v2"}）${if (cp != null) " 兼容模式" else ""}")
             if (adaptiveCpu) L.i("RVC_HOT_BACKEND requested=$vocoder cached=${savedPick?.preparedBackend} selected=${if (wantVoc) liveBackend else "ORT"}")
             if (earlyVoc != null) {
@@ -1767,7 +1781,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
 
     /** Release the optional retrieval index under heap pressure; the current block retains its own reference. */
     fun trimMemory(): String {
-        val ix = index ?: return ""
+        val ix = index?.data ?: return ""
         index = null
         L.w("live 内存吃紧：释放检索索引（${ix.ntotal} 条 × ${ix.d} 维），本次跳过检索")
         return "检索索引 ${ix.ntotal}×${ix.d}"
@@ -1775,7 +1789,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
 
     private fun pumpLoop() {
         val inputPace = RvcInputPace(SR)
-        var previousOverwrite = (io as? BufferedIo)?.overwrittenInputSamples() ?: 0
+        val buffered = io as? BufferedIo
+        var previousOverwrite = buffered?.overwrittenInputSamples() ?: 0
+        var lastGraceNs: Long? = null
         fun nextStep(): Int {
             val boundary = tierBoundary ?: return BLOCK_S
             if (!boundary.captureReady.isDone) {
@@ -1819,29 +1835,37 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 fresh = 0
                 val id = ++blkSeq
                 val readyNs = replay?.readyNs(id) ?: System.nanoTime()
-                // 27 版调度（alpha.27 c29129b 原样）：在途满了就丢这一块、补一块静音，不排队等名额
+                val blockMs = step * 1000 / SR
+                // 27 版调度：录音积压低时给偶发尖峰一次宽限，持续过载仍按顺序补静音。
                 val legacyAdmit = !adaptiveCpu && replay == null && !offlineMode
                 val block = if (!legacyAdmit) blockOrder.acquire(step) else {
-                    val cap = Rvc27Admit.cap(System.nanoTime() - startT, steadyHeadroom())
-                    if (cap == 3 && blockOrder.pending == 2 && System.nanoTime() - startT >= 2_000_000_000L) {
+                    val cap = Rvc27Admit.cap(readyNs - startT, steadyHeadroom())
+                    if (cap == 3 && blockOrder.pending == 2 && readyNs - startT >= 2_000_000_000L) {
                         spikeTolerated++
                         if (spikeTolerated % 20 == 1L) L.i("live 块#$id 尖峰容忍：在途 2 块但稳态有余量，多排 1 块不丢（累计 $spikeTolerated 次）")
                     }
                     blockOrder.tryAcquire(step, cap) ?: run {
+                        val queued = buffered?.queuedInputSamples() ?: step
+                        val graceMs = Rvc27Admit.graceMs(queued, step, blockMs, lastGraceNs?.let { readyNs - it } ?: Long.MAX_VALUE)
+                        if (graceMs == 0L) null else {
+                            lastGraceNs = readyNs
+                            blockOrder.tryAcquire(step, cap, graceMs).also {
+                                L.m("RVC_ADMIT_GRACE block=$id limitMs=$graceMs queuedMs=${queued * 1000 / SR} result=${if (it == null) "timeout" else "admitted"}")
+                            }
+                        }
+                    } ?: run {
                         synchronized(this) { dropped++; admitDrops++; noteAdmit(true) }
                         L.w("live 块#$id 丢弃：处理跟不上（在途 ${blockOrder.pending}），按顺序补静音 ${step * 1000 / SR}ms（淡出/淡入）")
                         // after-212a3：以前在这里直接 push 整块全零——在途的 2–3 块还没送出，静音会插到它们前面（顺序错位），
-                        // 两头都是硬切，用户听到的「电音」。改为跟在在途块后面按顺序送出，并走 emit()：前一块尾巴淡出、下一块头淡入（XF）
-                        runCatching { featExec.execute { runCatching { synExec.execute { try { if (running) emit(FloatArray(step + XF)) } catch (e: Exception) { L.e("丢块补静音失败", e) } } } } }
+                        // 按顺序送出缺块的静音，前一块尾巴完整淡出、下一块头完整淡入。
+                        runCatching { featExec.execute { runCatching { synExec.execute { try { if (running) emitGap(step) } catch (e: Exception) { L.e("丢块补静音失败", e) } } } } }
                         noteTrouble("丢块")
                         null
                     }
                 }
                 if (block == null) continue
-                val buffered = io as? BufferedIo
                 val queued0 = buffered?.queuedInputSamples() ?: 0
                 val overwrite = buffered?.overwrittenInputSamples() ?: 0L
-                val blockMs = step * 1000 / SR
                 if (block.waitNs > 0) {
                     L.m("RVC_BACKPRESSURE block=$id waitMs=${block.waitNs / 1_000_000} inputQueuedSamples=$queued0 blockMs=$blockMs")
                 }
@@ -1934,7 +1958,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 if (running && waitMs > 0) Thread.sleep(waitMs)
                 if (credit > 0 && L.enabled) L.m("RVC_SILENCE_PACE creditSamples=$credit waitMs=${waitMs.coerceAtLeast(0L)}")
                 outGain = 1f
-                emit(FloatArray(block.samples + XF))
+                emitGap(block.samples)
                 expireRuntimeTrial(block.samples * 1000 / SR)
                 health.overBudget(false)
             } catch (_: InterruptedException) {
@@ -1980,8 +2004,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 val a16 = decimator.process(win48, adv)
                 val tH = System.nanoTime()
                 val pr = protect
-                val keepRaw = index != null && indexRate > 0.01f && pr < 0.5f
-                val hub = runHubert(a16, index, indexRate, keepRaw = keepRaw)
+                val activeIndex = index?.data
+                val keepRaw = activeIndex != null && indexRate > 0.01f && pr < 0.5f
+                val hub = runHubert(a16, activeIndex, indexRate, keepRaw = keepRaw)
                 val phone = hub.phone; val idxMs = hub.indexMs
                 val tR = System.nanoTime()
                 val f0All = runF0(a16, if (adv % 3 == 0) adv / 3 else 0)
@@ -2059,7 +2084,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                         L.e("live netg", t)
                         inferGap(id, "合成", blockMs)
                         profileFault("合成失败：${t.message}")
-                        if (running) emit(FloatArray(block.samples + XF))
+                        if (running) emitGap(block.samples)
                     } finally { blockOrder.finish(); done?.countDown() }
                 }
                 done?.let { runCatching { it.await() } }
@@ -2116,16 +2141,13 @@ class LiveRvc(private val open0: (String) -> Any?) {
         }
     }
 
+    private fun emitGap(samples: Int) = emit(FloatArray(samples + XF), synthesized = false)
+
     /** Input includes the overlap. Its emitted duration belongs to the captured block. */
-    private fun emit(y: FloatArray): ShortArray? {
+    private fun emit(y: FloatArray, synthesized: Boolean = true): ShortArray? {
         if (!running) return null
         val samples = y.size - XF
-        val tail = prevTail
-        prevTail = y.copyOfRange(samples, y.size)
-        for (i in 0 until minOf(samples, XF)) {
-            val p = tail?.get(i) ?: 0f
-            y[i] = p * (1f - fadeIn[i]) + y[i] * fadeIn[i]
-        }
+        overlap.blend(y, samples, synthesized)
         postFxConfig?.let { postFx.process(y, samples, it()) }
         val out = ShortArray(samples) { i -> (y[i] * 32767f).toInt().coerceIn(-32768, 32767).toShort() }
         io?.push(out)

@@ -57,11 +57,16 @@ internal class RvcBlockOrder {
         return Block(samples, System.nanoTime() - start)
     }
 
-    /** 27 版调度：在途不足 [cap] 块才放行，满了返回 null（调用方丢块补静音，不等名额） */
-    fun tryAcquire(samples: Int, cap: Int): Block? {
+    /** Reserve the slots above the cap during acquisition, then keep just the one for this block. */
+    fun tryAcquire(samples: Int, cap: Int, graceMs: Long = 0L): Block? {
         require(samples > 0)
-        if (pending >= cap.coerceIn(1, capacity)) return null
-        return if (slots.tryAcquire()) Block(samples, 0L) else null
+        val needed = capacity - cap.coerceIn(1, capacity) + 1
+        val start = if (graceMs > 0) System.nanoTime() else 0L
+        val acquired = if (graceMs > 0) slots.tryAcquire(needed, graceMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            else slots.tryAcquire(needed)
+        if (!acquired) return null
+        if (needed > 1) slots.release(needed - 1)
+        return Block(samples, if (graceMs > 0) System.nanoTime() - start else 0L)
     }
 
     fun finish() {
@@ -442,14 +447,17 @@ object RvcBacklog {
 }
 
 /**
- * alpha.27 的在途块上限（c29129b pumpLoop，「27 版调度」原样沿用）：开始后 2 s 内、或稳态有余量时容 3 块在途，否则 2 块；
- * 在途已满就丢这一块、补一块静音（不排队等名额，延迟不会越积越多）
+ * alpha.27 的在途块上限（c29129b pumpLoop）：开始后 2 s 内、或稳态有余量时容 3 块在途，否则 2 块。
+ * 满员时，录音还没有明显排队才允许短等一次，持续跟不上时照常丢块补静音。
  */
 internal object Rvc27Admit {
     fun cap(sinceStartNs: Long, steadyHeadroom: Boolean): Int = if (sinceStartNs < 2_000_000_000L || steadyHeadroom) 3 else 2
     /** 稳态余量：最近窗口（≥8 块）特征 / 合成中位数都不超过块长的 75% */
     fun headroom(featP50: Long, synP50: Long, samples: Int, blockMs: Int): Boolean =
         samples >= 8 && featP50 <= blockMs * 3 / 4 && synP50 <= blockMs * 3 / 4
+
+    fun graceMs(queuedSamples: Int, blockSamples: Int, blockMs: Int, sinceGraceNs: Long): Long =
+        if (queuedSamples < blockSamples / 2 && sinceGraceNs >= 3_000_000L * blockMs) minOf(60L, blockMs / 5L) else 0L
 }
 
 /**

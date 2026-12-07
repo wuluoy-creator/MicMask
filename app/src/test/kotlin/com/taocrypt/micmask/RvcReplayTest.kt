@@ -1,5 +1,10 @@
 package com.taocrypt.micmask
 
+import com.taocrypt.micmask.inject.RvcOutputLatency
+import com.taocrypt.micmask.inject.RvcPlayout
+import com.taocrypt.micmask.inject.ShortRing
+import org.junit.Test
+
 private fun checkStartupComparison() {
     val steady = (0L until 40L).map { 30L * it }
     val normal = checkNotNull(RvcStartupReplay.compare(steady, 30))
@@ -98,6 +103,87 @@ private fun checkListening() {
 }
 
 class RvcReplayTest {
+    @Test fun delayCompensationKeepsMarkedSpeechInOrder() {
+        val blockTicks = 30
+        val frameSamples = 480
+        val blockSamples = blockTicks * frameSamples
+        val blocks = 36
+        val spoken = (0 until (blocks - 2) * blockTicks).filter { it % 60 < 33 }
+        val voice = spoken.toSet()
+        val pcm = List(blocks) { block ->
+            ShortArray(blockSamples) { sample ->
+                val sourceTick = block * blockTicks + sample / frameSamples
+                when {
+                    sourceTick !in voice -> 0
+                    sample % frameSamples == 1 -> 1 // Quiet speech sample must survive too.
+                    else -> (2_000 + sourceTick).toShort()
+                }
+            }
+        }
+
+        data class Result(val lateSpeechP95Ms: Long, val resumeMs: Long, val underruns: Long)
+        fun replay(adaptive: Boolean, compensate: Boolean, stall: Boolean): Result {
+            val ring = ShortRing(48_000 * 3)
+            val playout = RvcPlayout()
+            val latency = RvcOutputLatency(frameSamples)
+            val frame = ShortArray(frameSamples)
+            val arrivals = List(blocks) { i ->
+                // Two blocks are in flight at tick 390. The head finishes 40 ms into the admission grace.
+                when {
+                    stall && i == 10 -> 394
+                    stall && i == 11 -> 400
+                    stall && i == 12 -> 406
+                    else -> (i + 1) * blockTicks + 12
+                }
+            }
+            var ready = 0
+            var heard = 0
+            var resumed = -1L
+            val lateSpeech = ArrayList<Long>()
+            var lastUnderrun = Int.MIN_VALUE / 2
+            // Pauses are under 500 ms, so the old output policy's time-since-last-voice rule never trims them.
+            for (tick in 0..arrivals.last() + 150) {
+                if (ready < blocks && tick == arrivals[ready]) {
+                    ring.write(pcm[ready], 0, blockSamples)
+                    ready++
+                }
+                if (ready == blocks && ring.size() == 0) break
+                val before = playout.underruns
+                val now = tick * 10_000_000L
+                val count = playout.read(ring, frame, blockSamples + 8 * frameSamples,
+                    if (adaptive) blockSamples else 0, 1, mixerNs = now)
+                val underrun = playout.underruns != before
+                if (underrun) lastUnderrun = tick
+                val queued = ring.size()
+                latency.observe(now, queued, ring.writtenSamples, playout.primed, underrun, blockSamples, 1)
+                if (compensate && latency.trim(ring, now, queued) > 0) check(tick - lastUnderrun >= 200)
+                if (count == 0) continue
+                if (frame[0] == 0.toShort()) {
+                    check((0 until count).all { frame[it] == 0.toShort() })
+                } else {
+                    val sourceTick = frame[0].toInt() - 2_000
+                    check(sourceTick == spoken[heard++])
+                    check(count == frameSamples && frame[1] == 1.toShort())
+                    val delay = (tick - sourceTick) * 10L
+                    if (sourceTick >= 300 && resumed < 0) resumed = delay
+                    if (sourceTick >= 720) lateSpeech += delay
+                }
+            }
+            check(heard == spoken.size && ring.overwrittenSamples == 0L)
+            return Result(RvcReplayClock.percentile(lateSpeech, .95), resumed, playout.underruns)
+        }
+
+        for (adaptive in listOf(false, true)) {
+            val original = replay(adaptive, compensate = false, stall = false)
+            val steady = replay(adaptive, compensate = true, stall = false)
+            check(steady.lateSpeechP95Ms < original.lateSpeechP95Ms && steady.underruns == original.underruns)
+            val stalled = replay(adaptive, compensate = true, stall = true)
+            check(stalled.underruns > 0 && stalled.lateSpeechP95Ms < stalled.resumeMs)
+            println("adaptive=$adaptive steadyP95Ms=${original.lateSpeechP95Ms}->${steady.lateSpeechP95Ms} " +
+                "steadyUnderruns=${steady.underruns} stallMs=${stalled.resumeMs}->${stalled.lateSpeechP95Ms}")
+        }
+    }
+
     @org.junit.Test fun verifiesRvcReplay() {
         checkStartupComparison()
         for (blockMs in listOf(250, 300, 500)) checkMeasuredReplayPlayout(blockMs)

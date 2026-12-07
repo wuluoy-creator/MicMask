@@ -151,4 +151,30 @@ class A31SchedTest {
         order.finish(); order.finish(); order.finish()
         assertEquals(0, order.pending)
     }
+
+    @Test fun legacyAdmissionGrace() {
+        val grace = Rvc27Admit.graceMs(0, block, 300, Long.MAX_VALUE)
+        assertEquals(60L, grace)
+        assertEquals(50L, Rvc27Admit.graceMs(0, sr / 4, 250, Long.MAX_VALUE))
+        assertEquals(0L, Rvc27Admit.graceMs(block / 2, block, 300, Long.MAX_VALUE))
+        assertEquals(0L, Rvc27Admit.graceMs(0, block, 300, 899_000_000L))
+
+        val order = RvcBlockOrder()
+        repeat(2) { assertTrue(order.tryAcquire(block, 2) != null) }
+        assertNull(order.tryAcquire(block, 2, grace))
+        assertEquals(2, order.pending)
+
+        val waiting = java.util.concurrent.CountDownLatch(1)
+        val pump = java.util.concurrent.FutureTask {
+            check(order.tryAcquire(block, 2) == null)
+            waiting.countDown()
+            order.tryAcquire(block, 2, 1_000L)
+        }
+        Thread(pump).start()
+        assertTrue(waiting.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        order.finish()
+        assertEquals(block, pump.get(1, java.util.concurrent.TimeUnit.SECONDS)?.samples)
+        assertEquals(2, order.pending)
+        repeat(2) { order.finish() }
+    }
 }
