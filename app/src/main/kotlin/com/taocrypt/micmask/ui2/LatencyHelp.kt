@@ -36,7 +36,6 @@ import com.taocrypt.micmask.LatVerdict
 import com.taocrypt.micmask.LatencyReport
 import com.taocrypt.micmask.LatencySnapshot
 import com.taocrypt.micmask.MainViewModel
-import com.taocrypt.micmask.UiState
 import com.taocrypt.micmask.tr
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -142,7 +141,6 @@ private fun tipText(t: LatTip, s: LatencySnapshot) = when (t) {
     LatTip.THROTTLED -> tr("手机发热降频：建议先降温、关掉后台不用的应用，再看延迟")
     LatTip.FASTER_TIER -> tr("换更快档位：算力有余，块长越短延迟越低")
     LatTip.CHIP_UPGRADE -> tr("延迟偏高主要受芯片性能限制，最有效的办法是换性能更强的手机（实测骁龙 8 Gen 3 及以上可在 1000 ms 以内）")
-    LatTip.USE_LINK -> tr("用传音：把变声交给电脑或另一台手机")
     LatTip.POWER_SAVE_OFF -> tr("关闭省电模式")
     LatTip.COOL_DOWN -> tr("降温：摘手机壳、别边充边玩、远离热源")
     LatTip.CHARGE -> tr("插上充电器")
@@ -155,33 +153,23 @@ private fun tipText(t: LatTip, s: LatencySnapshot) = when (t) {
     LatTip.WIRED -> tr("换有线耳机")
 }
 
-/** 「延迟太高？」弹窗：通俗说明 → 常见因素 → 本机检测 → 建议；底部「还是觉得高」 */
+/** 「延迟太高？」弹窗：通俗说明 → 常见因素 → 本机检测 → 建议 */
 @Composable
-internal fun LatencyHelpDialog(vm: MainViewModel, st: UiState, openLink: () -> Unit) {
+internal fun LatencyHelpDialog(vm: MainViewModel) {
     var show by LatencyHelpUi.show
     if (!show) return
     val ctx = LocalContext.current
     val sum = MiuixTheme.colorScheme.onSurfaceVariantSummary
     var gen by remember { mutableIntStateOf(0) }
     var res by remember { mutableStateOf<Pair<LatencySnapshot, LatencyReport>?>(null) }
-    var confirm by remember { mutableStateOf(false) }
     LaunchedEffect(gen) {
         res = null
         res = withContext(Dispatchers.IO) { runCatching { vm.latencyCheck() }.onFailure { L.w("延迟自检失败：${it.message}") }.getOrNull() }
     }
-    fun close() { show = false; confirm = false; LatencyHelpUi.onClosed?.also { LatencyHelpUi.onClosed = null }?.invoke() }
-    WindowDialog(show = true, title = if (confirm) tr("还是觉得高") else tr("延迟太高？"), onDismissRequest = { close() }) {
-        if (confirm) {
-            Text(tr("延迟只影响说话衔接，不影响对方听到的音质；开黑、语音聊天等大部分场景不必在意。"), fontSize = 14.sp)
-            Text(tr("确认后状态行改为显示「流畅 / 偏慢」，长按可看数字；在 AI 高级设置「显示延迟数值」里可恢复。"), fontSize = 13.sp, color = sum, modifier = Modifier.padding(top = 8.dp))
-            TextButton(tr("改为显示流畅 / 偏慢"), onClick = { vm.setShowLatNum(false); close() }, modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                colors = ButtonDefaults.textButtonColorsPrimary())
-            TextButton(tr("返回"), onClick = { confirm = false }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
-            return@WindowDialog
-        }
+    fun close() { show = false; LatencyHelpUi.onClosed?.also { LatencyHelpUi.onClosed = null }?.invoke() }
+    WindowDialog(show = true, title = tr("延迟太高？"), onDismissRequest = { close() }) {
         Column(Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(tr("AI 变声完全在手机本地运行，不上传云端，所以很吃性能，建议用旗舰机。打大型游戏等高消耗场景，建议用「传音」把变声交给电脑或另一台手机，本机只收发声音。"), fontSize = 14.sp)
-            TextButton(tr("打开传音"), onClick = { close(); openLink() }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+            Text(tr("AI 变声在手机本地运行，流畅度取决于手机性能和系统分配的算力。"), fontSize = 14.sp)
 
             Text(tr("常见因素"), fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
             listOf(
@@ -221,7 +209,6 @@ internal fun LatencyHelpDialog(vm: MainViewModel, st: UiState, openLink: () -> U
                                 L.i("延迟自检：一键换档 → ${rep.fasterTier}")
                                 vm.setAiTune(tier = rep.fasterTier); vm.commitAiTune(); close()
                             }, modifier = Modifier.fillMaxWidth())
-                            LatTip.USE_LINK -> TextButton(tr("打开传音"), onClick = { close(); openLink() }, modifier = Modifier.fillMaxWidth())
                             LatTip.APP_THROTTLED -> if (vm.aiSchedMode() != com.taocrypt.micmask.RvcSched.AUTO || vm.aiBacklog() != com.taocrypt.micmask.RvcBacklog.CAP_3)
                                 TextButton(tr("调度改自动、积压 3 块"), onClick = {
                                     L.i("延迟自检：限频应用一键 → 调度自动、积压 3 块")
@@ -237,7 +224,6 @@ internal fun LatencyHelpDialog(vm: MainViewModel, st: UiState, openLink: () -> U
                 }
             }
         }
-        if (st.showLatNum) TextButton(tr("还是觉得高"), onClick = { confirm = true }, modifier = Modifier.fillMaxWidth().padding(top = 12.dp))
         TextButton(tr("关闭"), onClick = { close() }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp), colors = ButtonDefaults.textButtonColorsPrimary())
     }
 }

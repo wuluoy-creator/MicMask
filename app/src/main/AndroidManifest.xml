@@ -8,7 +8,7 @@
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
-    <!-- 录音：用户可以直接录自己的声音做变声/合成参考 -->
+    <!-- 录音：文件变声和 AI 录播需要麦克风 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -16,7 +16,6 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
-    <!-- 悬浮小窗：让「一键播放待发语音」浮在 QQ 上面，不用来回切界面 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- 系统权限模式：只有刷了 tools/magisk-module（priv-app + privapp-permissions）才会被授予；普通安装下系统直接忽略，不影响其他模式 -->
@@ -60,11 +59,6 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.MicMask">
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
-        <!-- 传音扫码配对：zxing-android-embedded 的扫码界面默认锁横屏，改成跟随传感器（竖屏也能扫） -->
-        <activity
-            android:name="com.journeyapps.barcodescanner.CaptureActivity"
-            android:screenOrientation="fullSensor"
-            tools:replace="android:screenOrientation" />
 
         <activity
             android:name=".MainActivity"
@@ -78,7 +72,7 @@
             </intent-filter>
             <!-- 桌面长按图标：导出日志 / 安全模式（静态快捷方式，指向 :crash 进程，主界面闪退、强制停止后也能用） -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
-            <!-- round10：分享 / 打开方式只留这一个入口「导入到 MicMask」（原 .SfxImport 别名已删除，其 mimeType 合并到这里），App 内按后缀分流 -->
+            <!-- 通过系统分享导入模型或文件变声的音频。 -->
             <intent-filter android:label="@string/share_label">
                 <action android:name="android.intent.action.SEND" />
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
@@ -102,7 +96,7 @@
             </intent-filter>
         </activity>
 
-        <!-- 崩溃提示 / 导出日志 / 安全模式：独立轻量进程，不初始化引擎、注入、插件（主进程启动即崩也能打开） -->
+        <!-- 崩溃提示 / 导出日志 / 安全模式：独立轻量进程，不初始化引擎和注入（主进程启动即崩也能打开） -->
         <activity
             android:name=".CrashActivity"
             android:exported="false"
@@ -110,13 +104,7 @@
             android:excludeFromRecents="true"
             android:taskAffinity="com.taocrypt.micmask.crash"
             android:theme="@style/Theme.MicMask.Crash" />
-        <!-- Tailscale 插件宿主：插件 .so 只加载进 :ts 进程，崩溃不影响 App -->
-        <service
-            android:name=".link.TsService"
-            android:exported="false"
-            android:process=":ts" />
 
-        <!-- QQ 语音代发：监听 QQ 进入录音态，自动外放合成好的语音 -->
         <!-- 应用内更新下载：前台服务保证通知常驻、进度实时刷新 -->
         <!-- 文件变声：前台服务显示分段进度、可取消 -->
         <service
@@ -127,29 +115,12 @@
             android:name=".update.UpdateService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
-        <!-- 模型/TTS 下载：前台服务保证切后台不断（alpha.7） -->
+        <!-- 模型下载：前台服务保证切后台不断（alpha.7） -->
         <service
             android:name=".repo.DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <service
-            android:name=".QqWatchService"
-            android:exported="true"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/qq_watch_config" />
-        </service>
-
-        <!-- 悬浮小窗：浮在 QQ 上面，点一下播一遍待发语音（外放通路的前置条件是 QQ 保持前台） -->
-        <service
-            android:name=".FloatingPlayService"
-            android:exported="false"
-            android:foregroundServiceType="mediaPlayback" />
         <service
             android:name=".LiveFloatService"
             android:exported="false"
@@ -158,11 +129,6 @@
             android:name=".LiveService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback|microphone" />
-        <!-- 传音：局域网音频收发（App 进程里做网络），用户在「传音」页开启才启动 -->
-        <service
-            android:name=".link.LinkService"
-            android:exported="false"
-            android:foregroundServiceType="mediaPlayback|microphone|dataSync" />
         <!-- Shizuku：免 root 获得 shell 身份，跑麦克风注入服务 -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

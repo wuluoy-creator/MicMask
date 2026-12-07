@@ -9,7 +9,7 @@ import java.security.MessageDigest
  *
  * 清单格式（均为可选，旧仓库没有就不显示试听）：
  * - models[].preview = {"male":{url,sha256,size,duration,pitch},"female":{…}}：男声 / 女声原始录音经该音色转换后的试听；
- * - 顶层 previewSource = {text,tts,license,readme,"male":{url,sha256,size,duration,…},"female":{…}}：转换前的原声。
+ * - 顶层 previewSource = {text,license,readme,"male":{url,sha256,size,duration,…},"female":{…}}：转换前的原声。
  * url 与其它文件一样相对 models.json 所在目录解析（[resolve]）。sha256（64 位十六进制）与 size（>0）必填，缺了这一段就忽略。
  * 缓存：cacheDir/previews/<音色id>/<male|female>.m4a，原声放 cacheDir/previews/.source/；每次播放前按 size + sha256 校验，
  * 不符就删掉重下（仓库重新生成试听后 sha 变了也会自动重下）。
@@ -28,7 +28,7 @@ object VoicePreview {
     }
 
     /** 顶层 previewSource：原声文案 / 许可 / 两段原声 */
-    data class Source(val text: String = "", val license: String = "", val tts: String = "", val clips: Map<String, Clip> = emptyMap())
+    data class Source(val text: String = "", val license: String = "", val clips: Map<String, Clip> = emptyMap())
 
     private val HEX64 = Regex("^[0-9a-fA-F]{64}$")
 

@@ -19,6 +19,24 @@ MicMask 由 atri-vc 改造而来，保留其版权与许可声明：
 
 Apache-2.0 全文见 notices/Apache-2.0.txt。ui2/glass 下的组件经 Miuzarte/ScrcpyForAndroid（Apache-2.0）移植而来，源文件头部保留了出处。
 
+### RVC-Fabric（MIT）
+
+实时变声后期处理（噪声门、压缩器、五段均衡器及预设、后期增益与软限幅）移植自 RVC-Fabric 1.9.3 的 `tools/dsp_fx.py`。[上游源码](https://github.com/Turing-Mirror/RVC-Fabric/blob/33da110/tools/dsp_fx.py)
+
+> MIT License
+>
+> Copyright (c) 2023 liujing04
+>
+> Copyright (c) 2023 源文雨
+>
+> Copyright (c) 2023 Ftps
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE.
+
 ### mobile-rvc（MIT）
 
 原生 NEON fp16 声码器（`app/src/main/cpp/vocoder/`：conv_f16/conv_f32 卷积内核、线程池、NSF-HiFiGAN 解码器）移植自
@@ -50,6 +68,20 @@ mobile-rvc 的解码器结构又移植自 RVC（mobile-rvc 的 THIRD_PARTY_NOTIC
 > MIT License, Copyright (c) 2019, Tim Sainburg
 >
 > （许可条款与上文 MIT 相同）
+
+### 内置 RVC HuBERT（MIT）
+
+默认 APK 中的 `assets/hubert/hubert_fp16.onnx` 由 `tools/export_hubert.py` 从 RVC WebUI 发布的 `hubert_base` 导出，保留 FP32 波形和特征接口。上游模型仓库标注 MIT 许可，APK 中的 `assets/hubert/LICENSE.txt` 附有 RVC MIT 许可。
+
+- 上游修订 `1be9d36ece685661920e1a7cb36eb0437c1e5581`。 [RVC WebUI HuBERT](https://huggingface.co/lj1995/VoiceConversionWebUI/tree/1be9d36ece685661920e1a7cb36eb0437c1e5581/hubert_base)
+- `pytorch_model.bin` 的 SHA-256 为 `cc8c20f4b90a520757260197a3ff2505705a7adbd20ad9eeaa4e1a9b38442ef5`。
+- `config.json` 的 SHA-256 为 `0346950779dfb7f9316fa74ed846e2b8a22a08eedfdc5387b73f327cb1a4a7cf`。
+
+### 内置 RMVPE 音高模型
+
+`assets/rmvpe/rmvpe_q8.onnx` 使用 MicMask 模型仓库发布的 INT8 版本（98,579,742 字节），由 `tools/fetch_rmvpe.py` 在构建前下载并核对 SHA-256 `ef3d4ffedb4da891b5535c055211d39918fd45839159191e7588c847bbb84129`。[MicMask 模型仓库](https://cnb.build/taocrypt/MicMask)
+
+RMVPE 由 Dream-High 发布，采用 Apache-2.0 许可。随 APK 提供 `assets/rmvpe/LICENSE.txt`。[RMVPE 上游](https://github.com/Dream-High/RMVPE)
 
 ### FCPE 音高模型（MIT，按需下载，不随 APK 分发）
 
@@ -186,37 +218,23 @@ MicMask 改为：共享通道放在 `/dev/micmask`（专用 SELinux 类型 `micm
 | mobile-rvc：原生 NEON fp16 声码器内核（app/src/main/cpp/vocoder） | MIT（见上文） |
 | mobile-rvc：AI 实时「响度跟随」「共振峰」「相位锁定」的思路与默认值（LiveRvc.kt、PhaseLock.kt，Kotlin 重写，共振峰改为 PSOLA） | MIT（见上文） |
 | RVC WebUI：合成器 / 声码器结构（经 mobile-rvc） | MIT（见 notices/RVC-MIT.txt） |
-| TTS 前端数据表（GPT-SoVITS / pypinyin / g2pW / chinese-roberta 词表） | MIT / MIT / Apache-2.0 / Apache-2.0 |
-| 内置音效 app/src/main/assets/sfx | CC0 1.0 / 公有领域（见 sfx/LICENSES.md） |
 | 3D-Speaker CAM++ 说话人嵌入模型（sherpa-onnx 导出的 ONNX，声纹门限按需下载，不随 APK 分发） | Apache-2.0（见上文） |
 | webrtc-aec3-kmp：软件回声消除的 Kotlin/JNI 绑定（Maven 依赖，含 libwebrtc_aec3_jni.so） | MIT（POM 写 BSD-3-Clause，见上文） |
 | WebRTC AEC3（经 webrtc-aec3-kmp）及其包含的 Abseil / JsonCpp / Ooura FFT | BSD-3-Clause + 专利授权 / Apache-2.0 / MIT 或公有领域 / Ooura 许可（见上文） |
 | Alkove SDK `ai.alkove:alkove`（含 libalkove.so）与 Focus / Cue / Timbre 模型权重（声纹聚焦按需下载，不随 APK 分发） | Apache-2.0（Focus 派生自 GTCRN，MIT；文本表 Unicode License v3；见上文） |
-| Concentus `io.github.jaredmdobson:concentus:1.0.2`：「传音」MicMask 自有协议的 Opus 编解码（手机与电脑版共用） | BSD-3-Clause（libopus：Xiph.Org、Skype、CSIRO、Microsoft 等；全文见 notices/concentus-BSD-3.txt） |
 | JmDNS `org.jmdns:jmdns`：电脑版局域网发现（mDNS） | Apache-2.0 |
 | JSON-java `org.json:json`：电脑版解析 GitHub Release / Beacon 数据 | Public Domain |
 | Compose Multiplatform（JetBrains）：电脑版界面框架 | Apache-2.0 |
-| ZXing core `com.google.zxing:core:3.5.3`：「传音」二维码生成与解码（手机） | Apache-2.0（Copyright ZXing authors） |
-| zxing-android-embedded `com.journeyapps:zxing-android-embedded:4.3.0`：「传音」扫码界面（手机） | Apache-2.0（Copyright JourneyApps） |
 | JNA `net.java.dev.jna:jna:5.15.0`（含 jnidispatch.dll）：电脑版调用 Windows 系统接口 / 原生音频库 | Apache-2.0 或 LGPL-2.1+ 双许可，MicMask 按 Apache-2.0 使用 |
 | QR Code generator（Project Nayuki）`io.nayuki:qrcodegen:1.8.0`：电脑版「接收」二维码生成 | MIT（全文见 notices/qrcodegen-MIT.txt） |
-| Tailscale 远程组网插件（`plugins/tailscale`，基于 tailscale.com Go 库）：**不随 APK / 电脑版安装包分发**，单独发布 | 插件代码 GPL-3.0；Tailscale 为 BSD-3-Clause，其余依赖见随插件发布的 `micmask-tailscale-<版本>-<平台>-licenses.txt` |
 
-### 传音二维码与电脑版组件（ZXing、JNA、QR Code generator）
+### 电脑版组件（JNA、QR Code generator）
 
-- 手机「传音」扫码配对使用 [ZXing](https://github.com/zxing/zxing)（`com.google.zxing:core`，Copyright ZXing authors）与
-  [zxing-android-embedded](https://github.com/journeyapps/zxing-android-embedded)（Copyright JourneyApps），均为 Apache License 2.0（全文见 `notices/Apache-2.0.txt`）。
 - 电脑版通过 [JNA](https://github.com/java-native-access/jna) 调用 Windows 接口与原生音频库 `mmaudio.dll`；JNA 以 Apache-2.0 或 LGPL-2.1（及以后版本）双许可发布，MicMask 选用 Apache-2.0（全文见 `notices/Apache-2.0.txt`）。
 - 电脑版「接收」二维码由 [Project Nayuki 的 QR Code generator](https://github.com/nayuki/QR-Code-generator) 生成，MIT License，全文见 `notices/qrcodegen-MIT.txt`：
 
 > QR Code generator library — https://www.nayuki.io/page/qr-code-generator-library
 > Copyright (c) Project Nayuki. (MIT License)
-
-### Tailscale 远程组网插件（不随安装包分发）
-
-`plugins/tailscale/` 是可选的远程组网插件（基于 [tailscale.com](https://github.com/tailscale/tailscale) 的 Go 库，BSD-3-Clause，Copyright (c) 2020 Tailscale Inc & contributors）。
-插件**不包含在 APK 与电脑版安装包中**，作为独立文件单独发布；每个平台的插件自带完整第三方许可清单
-`micmask-tailscale-<版本>-<平台>-licenses.txt`（由 CI 生成，随插件一起发布），详见插件目录的 `README.md`（含 tailscale.com 的 BSD-3-Clause 原文）。「Tailscale」是 Tailscale Inc. 的商标，MicMask 与其无关联。
 
 ## 模型与声音
 
@@ -233,22 +251,6 @@ MicMask 改为：共享通道放在 `/dev/micmask`（专用 SELinux 类型 `micm
 
 > liquid-glass — https://github.com/deepika-builds/liquid-glass
 > MIT License, Copyright (c) 2026 Deepika Rao
-
-### MicYou（GPL-3.0-or-later + MicYou Plugin Exception 1.0）
-
-「传音」功能兼容 [MicYou](https://github.com/MicYou-Dev/MicYou) 的局域网协议（握手串、`MicY`/`MicU` 帧格式、Protobuf 消息与字段号、端口与 mDNS 服务类型、会话与心跳规则），
-协议编解码与收发逻辑（`app/src/main/kotlin/com/taocrypt/micmask/link/`）参照 MicYou 公开源码重新实现；`tools/micyou_sim.py` 内嵌的 `.proto` 消息定义取自 MicYou 的
-`tauri-app/crates/micyou-protocol/proto/network.proto`。感谢 MicYou 作者与贡献者。
-同一目录下的 `MmLink*.kt`（MicMask Link 自有协议：SPAKE2 配对、AES-GCM、Opus/PCM，规范见 `docs/link-protocol.md`）为 MicMask 自行设计实现，不含 MicYou 代码。
-
-> MicYou — Turns your Android device into a high-quality PC microphone.
-> Copyright (C) 2026 LanRhyme <https://github.com/MicYou-Dev/MicYou>
->
-> This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by
-> the Free Software Foundation, either version 3 of the License, or (at your option) any later version, with the MicYou Plugin Exception.
-
-MicMask 整体按 GPL-3.0 发布；依 GPLv3 第 7 条，MicMask 中参照 MicYou 的部分按普通 GPL-3.0 提供，不附带其插件例外。
-「MicYou」是其作者的项目名称，MicMask 只在界面与文档中说明「兼容 MicYou 电脑端」，不用其名称和图标做宣传，也与其作者无关联。
 
 ### VB-CABLE（VB-Audio Software，捐赠软件，随电脑版安装包原样附带）
 

@@ -25,7 +25,20 @@ object Prefs {
                     e.putBoolean("_migrated", true).commit()
                     runCatching { old.edit().clear().commit(); app.deleteSharedPreferences(OLD) }
                 }
-                done = true
+                var saved = true
+                for (file in listOf(NAME, "live", "ui")) {
+                    val store = if (file == NAME) sp else app.getSharedPreferences(file, Context.MODE_PRIVATE)
+                    val values = store.all
+                    val retired = values.keys.filter { LegacyFeatureData.obsoletePreference(file, it) }
+                    if (retired.isEmpty()) continue
+                    val edit = store.edit()
+                    if (file == NAME) LegacyFeatureData.targetsToMigrate(values)?.let {
+                        edit.putString(LegacyFeatureData.LIVE_TARGETS, it)
+                    }
+                    retired.forEach { edit.remove(it) }
+                    saved = edit.commit() && saved
+                }
+                done = saved
             }
         }
         return sp

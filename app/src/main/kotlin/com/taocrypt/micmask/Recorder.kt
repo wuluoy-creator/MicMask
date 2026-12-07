@@ -49,7 +49,7 @@ class Recorder(private val ctx: Context) {
     class Result(
         /** 16k 单声道、已去直流 + 峰值归一化，可直接作为变声输入 */
         val samples16k: FloatArray,
-        /** 落盘的 wav（原始采样率，已归一化），可用于回放或当 TTS 参考音频 */
+        /** 落盘的 wav（原始采样率，已归一化），可用于回放或变声 */
         val file: File,
         val seconds: Float,
         val originRate: Int,

@@ -19,8 +19,8 @@ object Dirs {
     }
 
     /**
-     * 只给 App 进程自己读写的目录用（TTS、音色模型：读取和送进注入进程都由 App 完成）：
-     * 外部目录建得出就用外部，建不出记下原因并改用内部目录（这两处的查找本来就认内部目录）。
+     * 只给 App 进程自己读写的目录用（音色模型：读取和送进注入进程都由 App 完成）：
+     * 外部目录建得出就用外部，建不出记下原因并改用内部目录（模型查找也检查内部目录）。
      */
     fun extOrInternal(ext: File, internal: File, what: String, log: (String) -> Unit = { L.w(it) }): File {
         val why = mkdirsWhy(ext) ?: return ext

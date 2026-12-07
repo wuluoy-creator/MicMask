@@ -11,24 +11,20 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
-import micmask.core.Resampler
-import micmask.core.Wav
 import com.taocrypt.micmask.BuildConfig
 import com.taocrypt.micmask.L
+import com.taocrypt.micmask.LivePitch
 import rikka.shizuku.Shizuku
 import java.io.File
 import kotlin.math.roundToInt
 
-/**
- * App 侧：通过 Shizuku 拉起 [InjectorService]（shell 身份），把待发送语音直接「注入」目标 App 的麦克风。
- * 不外放、不受蓝牙耳机影响、目标 App 不需要在前台小窗。
- */
+/** App 侧连接注入服务，控制目标应用的实时 AI 变声。 */
 object MicInjector {
 
     const val DEFAULT_TARGET = "com.tencent.mobileqq,com.tencent.mm"
     private const val REQ_CODE = 7301
 
-    enum class Phase { IDLE, CONNECTING, WAITING, PLAYING, TAIL, LIVE, ERROR }
+    enum class Phase { IDLE, CONNECTING, LIVE, ERROR }
 
     @Volatile var binder: IBinder? = null
         private set
@@ -172,7 +168,7 @@ object MicInjector {
     @Volatile var scopeAuto = false
     fun loadScope(sp: android.content.SharedPreferences) {
         // 老用户沿用手动（他们选过目标应用）；新装默认自动
-        scopeAuto = sp.getBoolean("scope_auto", sp.getString("qqInjectTarget", null) == null)
+        scopeAuto = sp.getBoolean("scope_auto", !sp.contains(com.taocrypt.micmask.LegacyFeatureData.LIVE_TARGETS))
     }
 
     fun notReadyMsg(): String = if (privMode) tr("系统权限不可用：请确认已刷入 MicMask 系统权限模块并重启手机")
@@ -841,41 +837,13 @@ object MicInjector {
         ctx.packageManager.getApplicationInfo(pkg, 0).uid
     }.getOrDefault(-1)
 
-    /**
-     * 装载 [wav] 并接管目标 App 的麦克风。目标开始录音时自动放，录音结束自动还原真麦克风。
-     * 立即返回；结果走 [onPhase]。
-     */
-    fun inject(ctx: Context, wav: File, targetPkg: String, timeoutMs: Long = 60_000L) {
-        val app = ctx.applicationContext
-        val pkgs = targetPkg.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
-        val uids = if (scopeAuto) IntArray(0) else pkgs.map { uidOf(app, it) }.filter { it >= 0 }.distinct().toIntArray()
-        if (uids.isEmpty() && !scopeAuto) { setPhase(Phase.ERROR, tr("没找到目标 App：{0}", targetPkg)); return }
-        ensureBound(app) {
-            Thread {
-                try {
-                    val raw = toPcm48kStereo(app, wav)
-                    val loaded = loadPcm(raw)
-                    raw.delete()
-                    if (loaded <= 0) { setPhase(Phase.ERROR, tr("语音装载失败")); return@Thread }
-                    val err = arm(uids, timeoutMs, auto = true)
-                    if (err != null) { setPhase(Phase.ERROR, err); return@Thread }
-                    setPhase(Phase.WAITING, tr("已接管麦克风（{0} 个 App），现在去按住说话", uids.size))
-                    pollUntilIdle()
-                } catch (t: Throwable) {
-                    L.e("MicInjector 注入失败", t)
-                    setPhase(Phase.ERROR, tr("注入失败：{0}", t.message))
-                }
-            }.start()
-        }
-    }
-
     // ------------------------------------------------------------ 实时变声
 
     @Volatile var liveOn = false
         private set
 
-    /** 开始实时变声：真麦 → 变调 → 持续注入 [targetPkg]（逗号分隔多个）。[status] 回调运行状态文字。 */
-    fun startLive(ctx: Context, targetPkg: String, semis: Float, source: Int, external: Boolean = false, primeMs: Int = 100, rvcInShell: Boolean = false, linkRx: Boolean = false, status: (String) -> Unit) {
+    /** 开始实时 AI 变声并持续注入 [targetPkg]。 */
+    fun startLive(ctx: Context, targetPkg: String, pitch: () -> LivePitch, source: Int, status: (String) -> Unit) {
         val app = ctx.applicationContext
         val uids0 = targetPkg.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }
             .map { uidOf(app, it) }.filter { it >= 0 }.distinct().toIntArray().let { if (scopeAuto) IntArray(0) else it }
@@ -889,7 +857,7 @@ object MicInjector {
             status(tr("启动失败：{0}", msg)); return
         }
         if (!shizukuGranted()) { status(notReadyMsg()); return }
-        // alpha.32：已记住本机 shell 没有音频路由权限（同设备 + 同授权模式 + 同版本）→ 不再启动注入，弹说明（传音接收等不经过界面 toggleLive 的入口）
+        // alpha.32：已记住本机 shell 没有音频路由权限（同设备 + 同授权模式 + 同版本）→ 不再启动注入，弹说明
         if (shellRouteBlocked(app)) {
             L.i("MicInjector 实时变声没有启动：已记住本机 shell 没有 MODIFY_AUDIO_ROUTING（${routeGateMode()}），不再启动注入")
             main.post { onShellNoRoute?.invoke() }
@@ -906,14 +874,17 @@ object MicInjector {
         }
         ensureBound(app) {
             Thread {
-                // 传音接收模式开关每次都下发（旧 shell 不认识就忽略），保证普通变声/AI 变声不会沿用上一次接收的设置
-                runCatching { call(InjectorService.TX_LINK, { it.writeInt(1); it.writeInt(if (linkRx) 1 else 0) }) { } }
                 selectSink()
+                val initialPostFx = tunePostFx
+                val initialPitch = pitch()
                 val err = runCatching {
                     call(InjectorService.TX_LIVE_START, {
                         it.writeInt(uids.size); uids.forEach { u -> it.writeInt(u) }
-                        it.writeFloat(semis); it.writeInt(source or (if (recCompat) InjectorService.REC_COMPAT_FLAG else 0)); it.writeInt(if (external) 1 else 0); it.writeInt(primeMs); it.writeInt(if (rvcInShell) 1 else 0)
-                        writeTune(it)
+                        it.writeFloat(initialPitch.semitones)
+                        it.writeInt(source or (if (recCompat) InjectorService.REC_COMPAT_FLAG else 0))
+                        it.writeFloat(outputGainDb)
+                        writeTune(it, postFx = initialPostFx)
+                        it.writePitchMode(initialPitch)
                     }) { r -> r.readString() }
                 }.getOrElse { it.message ?: tr("调用失败") }
                 if (err != null) {
@@ -923,6 +894,12 @@ object MicInjector {
                 recPathNow = ""; underNow = -1L; stuckFired = false; echoFired = false
                 latReset()
                 liveOn = true
+                pushOutputGain()
+                if (initialPostFx != tunePostFx) pushTune()
+                main.post {
+                    val latestPitch = pitch()
+                    if (latestPitch != initialPitch) setLivePitch(latestPitch)
+                }
                 var lastBench = ""
                 setPhase(Phase.LIVE, tr("实时变声中"))
                 while (liveOn) {
@@ -948,13 +925,14 @@ object MicInjector {
                     kv["under"]?.toLongOrNull()?.let { underNow = it }
                     kv["bench"]?.takeIf { it.isNotEmpty() && it != lastBench }?.let { b -> lastBench = b; onBench?.invoke(b) }
                     perfOf(kv)
-                    main.post { status((modeLabel ?: if (external) tr("AI 变声") else tr("普通变声")) + (if (kv["sink"] == "shm") tr(" · 进程内供音") else "") + tr(" · 麦电平 {0} · 目标在录={1} · 缓冲 {2} ms · 断流 {3}", kv["live"], kv["recs"], (kv["outBuf"]?.toIntOrNull() ?: 0) / 48, kv["under"]) + (kv["eng"]?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: statusExtra?.invoke()?.let { " · $it" } ?: "") +
+                    main.post { status(tr("AI 变声") + (if (kv["sink"] == "shm") tr(" · 进程内供音") else "") + tr(" · 麦电平 {0} · 目标在录={1} · 缓冲 {2} ms · 断流 {3}", kv["live"], kv["recs"], (kv["outBuf"]?.toIntOrNull() ?: 0) / 48, kv["under"]) + (kv["eng"]?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "") +
                         // shell 侧 micHint 原文（供 i18n_check）：tr("没有收到麦克风数据，正在重建录音") tr("采集到的是纯静音（麦克风可能被系统静音或被占用）") tr("麦克风被系统静音（其他应用可能占用了录音）") tr("通话占用了降噪录音，已自动改用原始麦克风") tr("麦克风只录到静音，正在换录音方式") tr("麦克风只录到静音：请检查系统的麦克风权限/隐私开关，或在设置里换录音方式")
                         // alpha.18 换源提示：tr("目标被系统静音，已切换方案：原始麦克风 + 无障碍登记") tr("目标被系统静音，已切换方案：无障碍录音") tr("目标被系统静音，已切换方案：未处理录音 + 无障碍登记") tr("目标被系统静音，已切换方案：原始麦克风") tr("目标仍被系统静音：已试过的录音方式都无法解除") tr("本机录音被路由进注入通道，已改用原始麦克风")
                         // round11（alpha.23）：tr("蓝牙耳机麦没有声音，正在重建") tr("蓝牙耳机麦没有声音（系统没建立通话链路），已改用手机麦")
-                        // round9（alpha.21）：tr("此机系统录音机在本机开麦时会被系统静音，请用传音（电脑发送变声、手机只接收注入）") tr("此应用在本机开麦时会被系统静音（换录音方式无效），请用传音（电脑发送变声、手机只接收注入）")
+                        // shell 状态提示，供翻译表扫描。
+                        // tr("此机系统录音机在本机开麦时会被系统静音，可使用进程内供音") tr("此应用在本机开麦时会被系统静音（换录音方式无效），可使用进程内供音")
                         (if (sinkNow == "shm") zygModuleMismatch?.let { "\n⚠ $it" } ?: "" else "") +
-                        (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + if (it.startsWith(InjectorService.ZYG_HINT_PREFIX)) tr("{0} 在录音但没有接入进程内供音：需重启这些应用（设置›进程内供音目标应用 可一键重启）", it.removePrefix(InjectorService.ZYG_HINT_PREFIX)) else tr(it) + (if (it.contains("请用传音")) tr("（若是误判，如换了耳机 / 升级了系统：设置›其他›重置换源）") else "") } ?: "") +
+                        (kv["mic"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + if (it.startsWith(InjectorService.ZYG_HINT_PREFIX)) tr("{0} 在录音但没有接入进程内供音：需重启这些应用（设置›进程内供音目标应用 可一键重启）", it.removePrefix(InjectorService.ZYG_HINT_PREFIX)) else tr(it) + (if (it.endsWith("可使用进程内供音")) tr("（若是误判，如换了耳机 / 升级了系统：设置›其他›重置换源）") else "") } ?: "") +
                         // shell 侧 note 原文（2.1.1-alpha.6，供 i18n_check）：tr("注入通道不再取声音（可能被游戏或系统接管），正在重建") tr("声纹聚焦：本机性能不足，已降级") tr("此音色缺标准档（0.3 s）模型，已按 0.5 s 块长运行，延迟偏高；可重新下载该音色") tr("此音色缺省电档（0.5 s）模型，已按标准档运行")
                         (kv["note"]?.takeIf { it.isNotEmpty() }?.let { "\n⚠ " + tr(it) } ?: "")) }
                     Thread.sleep(300)
@@ -1071,6 +1049,8 @@ object MicInjector {
     /** round7 N14：注入进程报「模型文件损坏：<文件名>」时通知界面（每个文件只报一次） */
     @Volatile var onModelCorrupt: ((String) -> Unit)? = null
     private val corruptSeen = java.util.Collections.synchronizedSet(HashSet<String>())
+    fun forgetModelError(name: String) { corruptSeen.remove(name) }
+
     fun noteCorrupt(text: String?) {
         val name = Regex("模型文件损坏：([^，,\\s]+)").find(text ?: return)?.groupValues?.get(1) ?: return
         if (corruptSeen.add(name)) { L.w("MicInjector 模型文件损坏：$name"); main.post { onModelCorrupt?.invoke(name) } }
@@ -1096,7 +1076,6 @@ object MicInjector {
     @Volatile var perfBlk = 0L
     @Volatile var perfRtf = -1f
     @Volatile var perfEst = 0L
-    @Volatile var perfFluent: Boolean? = null
     /** latency-help：本次（停止后保留到下次开始）变声按 App 前台 / 后台分别累计的延迟统计 */
     val latStats = com.taocrypt.micmask.LatencyStats()
     @Volatile private var latFg: Boolean? = null
@@ -1108,10 +1087,9 @@ object MicInjector {
         latFg = fg
         latStats.add(now, fg, est, rtf, p["drop"] ?: -1L, kv["under"]?.toLongOrNull() ?: -1L)
         perfBlk = blk; perfRtf = rtf; perfEst = est
-        perfFluent = if (rtf < 0f) null else com.taocrypt.micmask.LatencyAdvisor.fluent(rtf, latStats.recentDrops(now))
     }
     /** 开始一次新的实时变声时清空前后台统计 */
-    private fun latReset() { latStats.reset(); latFg = null; perfBlk = 0L; perfRtf = -1f; perfEst = 0L; perfFluent = null }
+    private fun latReset() { latStats.reset(); latFg = null; perfBlk = 0L; perfRtf = -1f; perfEst = 0L }
     /** 2.1.4-alpha.2：注入服务报的「丢块多且被限频」的目标应用（状态字段 slow=），没有为 null */
     @Volatile var slowApp: com.taocrypt.micmask.SlowAppInfo? = null
     private var slowLogged = ""
@@ -1130,7 +1108,7 @@ object MicInjector {
         val p = kv["perf"].orEmpty().split(";").mapNotNull { it.split(":", limit = 2).takeIf { a -> a.size == 2 } }.associate { it[0] to (it[1].toLongOrNull() ?: 0L) }
         val ob = (kv["outBuf"]?.toIntOrNull() ?: 0) / 48
         val blk = p["blk"] ?: 0L
-        if (blk <= 0L) { perfLine = ""; perfDetail = ""; perfRtf = -1f; perfFluent = null; return }
+        if (blk <= 0L) { perfLine = ""; perfDetail = ""; perfRtf = -1f; return }
         if ((p["n"] ?: 0L) == 0L) {
             latFeed(blk, 0L, -1f, p, kv)
             perfLine = tr("等待说话… · 块长 {0} ms", blk) + slowTail
@@ -1164,8 +1142,6 @@ object MicInjector {
         ).filter { it.isNotEmpty() }.joinToString("\n")
     }
 
-    /** 附加状态（实时 RVC 引擎的耗时等） */
-    @Volatile var statusExtra: (() -> String)? = null
     /** 实时变声启动后引擎报出的测速摘要（每个音色记一次，供状态行展示） */
     @Volatile var onBench: ((String) -> Unit)? = null
     /** 注入服务最近一次状态里的引擎代数（-1=旧服务不报）、引擎状态、测速摘要；热切换音色时用来等新音色真正生效 */
@@ -1175,12 +1151,16 @@ object MicInjector {
     /** 本次实时变声的录音路径（shell 状态 recPath=）、断流计数（under=）；统计用，取不到为 ""/-1 */
     @Volatile var recPathNow = ""
     @Volatile var underNow = -1L
-    /** 状态栏显示的模式名（AI 变声 / 普通变声 / 虚拟声卡），由界面在启动时设置 */
-    @Volatile var modeLabel: String? = null
 
     /** 把模型文件描述符交给 shell 进程（它读不了 App 私有目录），shell 侧 mmap */
     fun sendLiveModels(ctx: Context, names: List<String>): String? {
         val files = names.mapNotNull { n -> com.taocrypt.micmask.ModelStore.locate(ctx, n)?.let { n to it } }
+        if (com.taocrypt.micmask.ModelStore.HUBERT in names && files.none { it.first == com.taocrypt.micmask.ModelStore.HUBERT }) {
+            return tr("HuBERT 模型不可用，请重新导入或检查存储空间")
+        }
+        if (com.taocrypt.micmask.ModelStore.RMVPE in names && files.none { it.first == com.taocrypt.micmask.ModelStore.RMVPE }) {
+            return tr("RMVPE 模型不可用，请重新导入或检查存储空间")
+        }
         if (files.isEmpty()) return tr("没有模型")
         // 没连上注入服务又没有 Shizuku / Root 权限：ensureBound 不会回调，别干等 90 s 再报「传模型超时」
         if (binder?.pingBinder() != true && !shizukuPermitted()) return notReadyMsg() + tr("（性能测试要在 Shizuku 或 ROOT 模式下进行）")
@@ -1216,57 +1196,21 @@ object MicInjector {
         return (runCatching { call(InjectorService.TX_LIVE_BENCH, { d -> writeTune(d, tier, voc, feat, syn) }) { r -> r.readString() } ?: "" }.getOrElse { "失败：${it.message}" }).also { noteCorrupt(it) }
     }
 
-    fun calibrate(ctx: Context, names: List<String>, semitones: Float) = calibration(ctx, names, semitones, clear = false)
-    fun clearCalibration(ctx: Context, names: List<String>, semitones: Float) = calibration(ctx, names, semitones, clear = true)
+    fun calibrate(ctx: Context, names: List<String>, pitch: LivePitch) = calibration(ctx, names, pitch, clear = false)
+    fun clearCalibration(ctx: Context, names: List<String>, pitch: LivePitch) = calibration(ctx, names, pitch, clear = true)
 
-    private fun calibration(ctx: Context, names: List<String>, semitones: Float, clear: Boolean): String {
+    private fun calibration(ctx: Context, names: List<String>, pitch: LivePitch, clear: Boolean): String {
         if (liveOn) return "失败：请先停止变声"
         sendLiveModels(ctx, names)?.let { return "失败：$it" }
         return runCatching {
             call(InjectorService.TX_RVC_CALIBRATE, { d ->
                 d.writeInt(if (clear) 1 else 0)
-                d.writeFloat(semitones)
+                d.writeFloat(pitch.semitones)
                 writeTune(d)
+                d.writePitchMode(pitch)
             }) { r -> r.readString() } ?: "失败：测试服务没有返回结果"
         }.getOrElse { "失败：${it.message}" }
     }
-
-    /** 外部模式：拉取真麦 PCM（48k mono），没有则返回空数组 */
-    fun livePull(max: Int): ShortArray {
-        val bytes = runCatching { call(InjectorService.TX_LIVE_PULL, { it.writeInt(max) }) { r -> r.createByteArray() } }
-            .getOrNull() ?: return ShortArray(0)
-        return ShortArray(bytes.size / 2) { i -> ((bytes[2 * i].toInt() and 0xff) or (bytes[2 * i + 1].toInt() shl 8)).toShort() }
-    }
-
-    /** 外部模式：推送处理后的 PCM（48k mono） */
-    fun livePush(pcm: ShortArray) {
-        val bytes = ByteArray(pcm.size * 2)
-        for (i in pcm.indices) { val v = pcm[i].toInt(); bytes[2 * i] = v.toByte(); bytes[2 * i + 1] = (v shr 8).toByte() }
-        runCatching { call(InjectorService.TX_LIVE_PUSH, { it.writeByteArray(bytes) }) { } }
-    }
-
-    /** 传音发送取点开关（shell 把注入前的 tapBuf 复制一份）；返回 shell 是否支持 */
-    fun linkTap(on: Boolean): Boolean = runCatching {
-        call(InjectorService.TX_LINK, { it.writeInt(2); it.writeInt(if (on) 1 else 0) }) { r -> r.dataAvail() >= 4 && r.readInt() == InjectorService.LINK_MAGIC }
-    }.getOrDefault(false)
-
-    /** 传音接收：按链路自适应改 shell 侧预缓冲（ms）；返回 shell 是否支持 */
-    fun linkPrime(ms: Int): Boolean = runCatching {
-        call(InjectorService.TX_LINK, { it.writeInt(4); it.writeInt(ms) }) { r -> r.dataAvail() >= 8 && r.readInt() == InjectorService.LINK_MAGIC && r.readInt() == 1 }
-    }.getOrDefault(false)
-
-    /** 传音发送取点来源：true = shell 录到的真麦（接收注入时用，防回环），false = 注入前输出；返回 shell 是否支持 */
-    fun linkTapMic(on: Boolean): Boolean = runCatching {
-        call(InjectorService.TX_LINK, { it.writeInt(5); it.writeInt(if (on) 1 else 0) }) { r -> r.dataAvail() >= 8 && r.readInt() == InjectorService.LINK_MAGIC && r.readInt() == 1 }
-    }.getOrDefault(false)
-
-    /** 传音：拉取取点 PCM（48k 单声道）；不支持/未连接返回 null，暂无数据返回空数组 */
-    fun linkPull(max: Int): ShortArray? = runCatching {
-        call(InjectorService.TX_LINK, { it.writeInt(3); it.writeInt(max) }) { r ->
-            if (r.dataAvail() < 4 || r.readInt() != InjectorService.LINK_MAGIC) null
-            else { val b = r.createByteArray() ?: ByteArray(0); ShortArray(b.size / 2) { i -> ((b[2 * i].toInt() and 0xff) or (b[2 * i + 1].toInt() shl 8)).toShort() } }
-        }
-    }.getOrNull()
 
     /** 变声中换音色：先 [sendLiveModels] 送新合成器，再调这个让 shell 重启推理；返回是否生效 */
     /** 当前引擎代数：直接问一次状态，不等轮询 */
@@ -1279,9 +1223,24 @@ object MicInjector {
 
     fun reloadLive(): Boolean = liveOn && runCatching { call(InjectorService.TX_LIVE_RELOAD) { r -> r.readInt() == 1 } }.getOrDefault(false)
 
-    fun setLiveSemis(semis: Float) {
+    fun setLivePitch(pitch: LivePitch) {
         if (!liveOn) return
-        runCatching { call(InjectorService.TX_LIVE_SET, { it.writeFloat(semis) }) { } }
+        runCatching {
+            call(InjectorService.TX_LIVE_SET, {
+                it.writeFloat(pitch.semitones)
+                it.writePitchMode(pitch)
+            }) { }
+        }
+    }
+
+    private fun Parcel.writePitchMode(pitch: LivePitch) {
+        // 旧注入服务把第一个非零值读成男声→女声，女声→男声的模式放在后面。
+        if (pitch.modeId == LivePitch.FEMALE_TO_MALE.modeId) {
+            writeInt(0)
+            writeInt(pitch.modeId)
+        } else {
+            writeInt(pitch.modeId)
+        }
     }
 
     /** (距上次有声输出 ms, 输出缓冲 ms)；未连接返回 null */
@@ -1330,7 +1289,9 @@ object MicInjector {
     @Volatile var tuneSched = 0
     /** 2.1.4-alpha.2：蓝牙麦只在目标录音时占用通话链路（输入通道 = 蓝牙耳机时才起作用）；默认关 */
     @Volatile var tuneBtLazy = false
-    private fun writeTune(d: android.os.Parcel, tier: Int = tuneTier, voc: Int = tuneVoc, feat: Int = tuneFeat, syn: Int = tuneSyn) { d.writeInt(tier); d.writeFloat(tuneGate); d.writeInt(feat); d.writeInt(syn); d.writeInt(if (tunePin) 1 else 0); d.writeFloat(tuneIdx); d.writeInt(voc); d.writeFloat(tuneRms); d.writeFloat(tuneFormant); d.writeInt(if (tunePl) 1 else 0); d.writeInt(if (tuneDnIn) 1 else 0); d.writeInt(if (tuneDnOut) 1 else 0); d.writeInt(tuneMic)
+    @Volatile internal var tunePostFx: String? = null
+    private fun writeTune(d: Parcel, tier: Int = tuneTier, voc: Int = tuneVoc, feat: Int = tuneFeat, syn: Int = tuneSyn,
+                          postFx: String? = tunePostFx) { d.writeInt(tier); d.writeFloat(tuneGate); d.writeInt(feat); d.writeInt(syn); d.writeInt(if (tunePin) 1 else 0); d.writeFloat(tuneIdx); d.writeInt(voc); d.writeFloat(tuneRms); d.writeFloat(tuneFormant); d.writeInt(if (tunePl) 1 else 0); d.writeInt(if (tuneDnIn) 1 else 0); d.writeInt(if (tuneDnOut) 1 else 0); d.writeInt(tuneMic)
         // 声纹门限（追加在末尾，旧版 shell 读到 tuneMic 就停，兼容）
         val e = tuneVpEmb
         d.writeInt(if (tuneVpOn) 1 else 0); d.writeFloat(tuneVpThr); d.writeInt(e?.size ?: 0); e?.forEach { d.writeFloat(it) }
@@ -1348,6 +1309,7 @@ object MicInjector {
         d.writeInt(tuneSched)
         // 按需占用（2.1.4-alpha.2）：追加在调度诊断之后；旧版 shell 读完调度诊断就停，忽略此字段
         d.writeInt(if (tuneBtLazy) 1 else 0)
+        d.writeString(postFx)
     }
     /** 变声中录入声纹门限的进度 / 结果（TX_VP_ENROLL 应答）；state 见 InjectorService.TX_VP_ENROLL */
     class VpEnroll(val state: Int, val sec: Int, val levelDb: Float, val err: Int, val detail: String,
@@ -1380,34 +1342,27 @@ object MicInjector {
         }
     }.getOrNull()
 
+    private val tuneLock = Any()
+
     fun pushTune() {
-        if (!liveOn) return
-        runCatching { call(InjectorService.TX_LIVE_TUNE, { d -> writeTune(d) }) { } }
-    }
-
-    /** round7 N9：注入进程在跑（传音接收注入 / 发送取点）但没在变声时也把参数推过去（目前用于输入麦克风）；
-     *  shell 侧没有引擎时 readTune 只更新字段、不重载 */
-    fun pushTuneIfAlive() {
-        if (liveOn) return pushTune()
-        val b = binder ?: return
-        if (!runCatching { b.pingBinder() }.getOrDefault(false)) return
-        runCatching { call(InjectorService.TX_LIVE_TUNE, { d -> writeTune(d) }) { } }
-    }
-
-    /** postFx：after-211 AI 后期来源（0 无 / 1 普通音色 / 2 声卡），-1 = 不是 AI 模式；追加在参数之后，注入进程只用来写日志 */
-    fun setFx(a: FloatArray, postFx: Int = -1) {
-        if (!liveOn) return
-        runCatching { call(InjectorService.TX_LIVE_FX, { d -> d.writeInt(a.size); a.forEach { d.writeFloat(it) }; d.writeInt(postFx) }) { } }
-    }
-
-    /** 语音包：把 48k mono s16le 文件交给注入进程混进麦克风通道。返回采样数，失败 -1 */
-    fun playSfx(f: File, gain: Float, loop: Boolean): Int = runCatching {
-        ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            call(InjectorService.TX_SFX_PLAY, { d -> d.writeFileDescriptor(pfd.fileDescriptor); d.writeFloat(gain); d.writeInt(if (loop) 1 else 0) }) { it.readInt() }
+        synchronized(tuneLock) {
+            if (!liveOn) return
+            runCatching { call(InjectorService.TX_LIVE_TUNE, { d -> writeTune(d) }) { } }
         }
-    }.getOrDefault(-1)
+    }
 
-    fun stopSfx() { runCatching { call(InjectorService.TX_SFX_STOP) { } } }
+    @Volatile private var outputGainDb = 0f
+
+    @Synchronized
+    fun setOutputGain(db: Float) {
+        outputGainDb = db
+        pushOutputGain()
+    }
+
+    @Synchronized
+    private fun pushOutputGain() {
+        if (liveOn) runCatching { call(InjectorService.TX_OUTPUT_GAIN, { it.writeFloat(outputGainDb) }) { } }
+    }
 
     fun setMonitor(on: Boolean) {
         if (!liveOn) return
@@ -1425,7 +1380,7 @@ object MicInjector {
     /**
      * 停止实时变声。[app] 非空 = 用户按的「停止」（主按钮 / 悬浮窗 / 通知）：DISARM 当前注入进程后，
      * 再在后台清掉其他所有注入进程（孤儿）；当前进程 DISARM 失败或没连上时连它一起结束（exitstuck）。
-     * 内部切换（改设置后重启变声、传音等）不传 [app]，保留当前进程，避免每次都重载模型。
+     * 内部切换（改设置后重启变声）不传 [app]，保留当前进程，避免每次都重载模型。
      */
     fun stopLive(app: Context? = null) {
         liveOn = false; perfLine = ""; perfDetail = ""
@@ -1439,144 +1394,12 @@ object MicInjector {
         }
     }
 
-    fun stop() {
-        runCatching { call(InjectorService.TX_DISARM) { } }
-        setPhase(Phase.IDLE, tr("已还原真麦克风"))
-    }
-
-    val active: Boolean get() = phase == Phase.WAITING || phase == Phase.PLAYING || phase == Phase.CONNECTING
-
     fun ping(): String = runCatching {
         call(InjectorService.TX_PING) { r -> tr("uid={0} 路由权限={1}", r.readInt(), if (r.readInt() == 1) tr("有") else tr("无")) }
     }.getOrElse { tr("未连接") }
 
     fun status(): String = runCatching { call(InjectorService.TX_STATUS) { it.readString() ?: "" } }
         .getOrElse { tr("未连接") }
-
-    // ------------------------------------------------------------ 内部
-
-    private fun pollUntilIdle() {
-        while (true) {
-            Thread.sleep(200)
-            val s = status()
-            val kv = s.split("|").mapNotNull { p -> p.split("=", limit = 2).takeIf { it.size == 2 } }
-                .associate { it[0] to it[1] }
-            when (kv["phase"]) {
-                "PLAYING", "LEAD" -> if (phase != Phase.PLAYING) setPhase(Phase.PLAYING, tr("正在注入…"))
-                // 语音已放完，目标还在录：继续垫底噪保持接管，等用户松手；UI 视为播完
-                "TAIL" -> if (phase != Phase.TAIL) setPhase(Phase.TAIL, tr("播放完毕，可以松手发送了"))
-                "WAITING" -> {}
-                else -> {
-                    val err = kv["err"].orEmpty()
-                    if (err.isNotEmpty()) setPhase(Phase.ERROR, tr("注入中断：{0}", err))
-                    else setPhase(Phase.IDLE, if (kv["seenRec"] == "1") tr("已注入（触发={0}），真麦克风已还原", kv["trig"])
-                        else tr("等了 60 秒没看到目标录音，已还原（recs={0}）", kv["recs"]))
-                    return
-                }
-            }
-        }
-    }
-
-    private fun arm(uids: IntArray, timeoutMs: Long, auto: Boolean): String? = call(InjectorService.TX_ARM, {
-        it.writeInt(uids.size); uids.forEach { u -> it.writeInt(u) }
-        it.writeInt(if (auto) 1 else 0); it.writeLong(timeoutMs)
-    }) { r -> r.readString() }
-
-    // ------------------------------------------------------------ 自检
-
-    /**
-     * 注入自检：把本 App 自己当目标，注入 1 kHz 测试音，再用 AudioRecord 录 3 秒看录到了什么。
-     * 分别测 VOICE_COMMUNICATION（QQ/微信语音常用）和 MIC 两种音源。
-     * 结果文字回调到 [done]（主线程）。
-     */
-    fun selfTest(ctx: Context, done: (String) -> Unit) {
-        val app = ctx.applicationContext
-        if (app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            done(tr("自检需要录音权限，先在「变声」页录一次音授权")); return
-        }
-        if (!shizukuPermitted()) { done(notReadyMsg()); return }
-        main.postDelayed({ if (binder == null) done(if (rootMode) tr("注入服务 10 秒没连上（Root 自启失败）") else tr("注入服务 10 秒没连上（Shizuku 拉起失败）")) }, 10_000)
-        ensureBound(app) {
-            Thread {
-                val sb = StringBuilder()
-                sb.append(tr("服务：")).append(ping()).append('\n')
-                for ((name, src) in listOf(
-                    "VOICE_COMMUNICATION" to android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    "MIC" to android.media.MediaRecorder.AudioSource.MIC,
-                )) {
-                    sb.append(name).append("：").append(runCatching { testOnce(app, src) }
-                        .getOrElse { tr("出错 {0}", it.message) }).append('\n')
-                }
-                runCatching { call(InjectorService.TX_DISARM) { } }
-                phase = Phase.IDLE
-                val r = sb.toString().trim()
-                L.i("MicInjector 自检结果：\n$r")
-                main.post { done(r) }
-            }.start()
-        }
-    }
-
-    private fun testOnce(app: Context, source: Int): String {
-        val sr = 48000
-        // 2.5 秒 1 kHz 测试音（-12 dBFS）
-        val n = sr * 5 / 2
-        val pcm = ByteArray(n * 4)
-        for (i in 0 until n) {
-            val v = (Math.sin(2 * Math.PI * 1000.0 * i / sr) * 8000).toInt()
-            val lo = (v and 0xff).toByte(); val hi = ((v shr 8) and 0xff).toByte()
-            pcm[i * 4] = lo; pcm[i * 4 + 1] = hi; pcm[i * 4 + 2] = lo; pcm[i * 4 + 3] = hi
-        }
-        val f = File(app.cacheDir, "selftest.pcm").apply { writeBytes(pcm) }
-        loadPcm(f); f.delete()
-        val err = arm(intArrayOf(android.os.Process.myUid()), 8000L, auto = true)
-        if (err != null) return tr("ARM 失败：{0}", err)
-        Thread.sleep(200)
-        val minBuf = android.media.AudioRecord.getMinBufferSize(sr,
-            android.media.AudioFormat.CHANNEL_IN_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT)
-        @Suppress("MissingPermission")
-        val rec = android.media.AudioRecord(source, sr, android.media.AudioFormat.CHANNEL_IN_MONO,
-            android.media.AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, sr / 5 * 2))
-        if (rec.state != android.media.AudioRecord.STATE_INITIALIZED) {
-            call(InjectorService.TX_DISARM) { }; return tr("AudioRecord 初始化失败")
-        }
-        val buf = ShortArray(sr * 3)
-        var got = 0
-        rec.startRecording()
-        val dev = runCatching { rec.routedDevice?.let { "${it.type}/${it.productName}" } }.getOrNull() ?: "?"
-        while (got < buf.size) {
-            val r = rec.read(buf, got, minOf(2048, buf.size - got))
-            if (r <= 0) break
-            got += r
-        }
-        rec.stop(); rec.release()
-        val st = status()
-        call(InjectorService.TX_DISARM) { }
-        Thread.sleep(300)
-        // 跳过前 0.4 秒，算整体能量和 1 kHz 能量占比（Goertzel）
-        val from = minOf(got, sr * 2 / 5)
-        var e = 0.0
-        for (i in from until got) e += buf[i].toDouble() * buf[i]
-        val cnt = (got - from).coerceAtLeast(1)
-        val rms = Math.sqrt(e / cnt)
-        val db = if (rms < 1e-9) -120.0 else 20 * Math.log10(rms / 32768.0)
-        val k = 2 * Math.cos(2 * Math.PI * 1000.0 / sr)
-        var s1 = 0.0; var s2 = 0.0
-        for (i in from until got) { val s0 = buf[i] + k * s1 - s2; s2 = s1; s1 = s0 }
-        val pTone = (s1 * s1 + s2 * s2 - k * s1 * s2) * 2 / cnt / cnt
-        val ratio = if (e <= 0) 0.0 else (pTone / (e / cnt)).coerceIn(0.0, 1.0)
-        val verdict = when {
-            db < -70 -> tr("录到静音 → 麦克风被接管了，但注入的声音没进来")
-            ratio > 0.4 -> tr("✅ 录到了测试音，注入可用")
-            else -> tr("❌ 录到的是真实环境声 → 没被接管")
-        }
-        return tr("{0}（%.0f dBFS，测试音占比 %.0f%%，设备 {1}，{2}）", verdict, dev, st).format(db, ratio * 100)
-    }
-
-    private fun loadPcm(f: File): Int {
-        ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            return call(InjectorService.TX_LOAD, { it.writeFileDescriptor(pfd.fileDescriptor) }) { it.readInt() }
-        }
-    }
 
     private fun <T> call(code: Int, reader: (Parcel) -> T): T = call(code, {}, reader)
 
@@ -1587,27 +1410,13 @@ object MicInjector {
             writer(d)
             lastTx = code; lastTxAt = android.os.SystemClock.elapsedRealtime()
             val ok = try { b.transact(code, d, r, 0) } catch (e: android.os.DeadObjectException) { noteDead(code, e); throw e }
+            if (!ok && code == InjectorService.TX_LIVE_START)
+                throw IllegalStateException(tr("注入服务仍是旧版本：请在设置的「其他」中停止注入，再开始变声"))
             if (!ok && code == InjectorService.TX_RVC_CALIBRATE)
-                throw IllegalStateException(tr("注入服务还是旧版本，不支持人声测速：请在 设置 → 其他 点「停止注入」后再测"))
+                throw IllegalStateException(tr("注入服务还是旧版本，不支持人声测速：请在 设置 → 故障排查 点「停止注入」后再测"))
             r.readException()
             return reader(r)
         } finally { d.recycle(); r.recycle() }
-    }
-
-    /** WAV → 48k 立体声 PCM16LE 裸数据（写到 cache） */
-    private fun toPcm48kStereo(ctx: Context, wav: File): File {
-        val d = Wav.read(wav)
-        val mono = if (d.sampleRate == 48000) d.samples else Resampler.convert(d.samples, d.sampleRate, 48000)
-        val out = ByteArray(mono.size * 4)
-        var o = 0
-        for (x in mono) {
-            val s = (x.coerceIn(-1f, 1f) * 32767f).roundToInt()
-            val lo = (s and 0xff).toByte(); val hi = ((s shr 8) and 0xff).toByte()
-            out[o++] = lo; out[o++] = hi; out[o++] = lo; out[o++] = hi
-        }
-        val f = File(ctx.cacheDir, "inject_${System.currentTimeMillis()}.pcm")
-        f.writeBytes(out)
-        return f
     }
 
     // ------------------------------------------------------------ shell 日志搬运

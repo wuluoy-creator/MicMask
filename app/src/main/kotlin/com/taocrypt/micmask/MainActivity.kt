@@ -51,7 +51,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) { withFrameNanos { }; firstFrame = true; CrashGuard.onFirstFrame(applicationContext) }
         }
         if (CrashGuard.safeMode) android.widget.Toast.makeText(this,
-            tr("安全模式：本次未加载插件与实验功能、未自动连接。下次正常打开即恢复。"), android.widget.Toast.LENGTH_LONG).show()
+            tr("安全模式：本次不自动恢复悬浮窗。下次正常打开即恢复。"), android.widget.Toast.LENGTH_LONG).show()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -69,28 +69,21 @@ class MainActivity : ComponentActivity() {
             else -> emptyList()
         }
         if (uris.isNotEmpty()) {
-            // 第 6 轮：分享 / 打开方式选的是「导入到 MicMask 音效包」（activity-alias .SfxImport）→ 导入音效包。round10 已删除该别名（只剩「导入到 MicMask」），这里只为兼容旧快捷方式
-            val toSfx = i?.component?.className?.endsWith(".SfxImport") == true
-            L.i("收到分享/打开 ${uris.size} 个文件 type=${i?.type}${if (toSfx) "（导入音效包）" else ""}")
-            SharedIn.toSfx = toSfx; SharedIn.uris.value = uris; i?.action = null
+            L.i("收到分享或打开的 ${uris.size} 个文件")
+            SharedIn.uris.value = uris
+            i?.action = null
         }
     }
 
-    // 从系统授权页 / 无障碍设置返回时刷新状态
+    // 从系统授权页返回时刷新状态
     override fun onResume() {
         super.onResume()
-        vmRef?.refreshQqWatchState()
         vmRef?.refreshInjectState()
-        vmRef?.refreshFloatingState()
         vmRef?.refreshLiveFloat()
-        // 传音「自动连接」：回到前台时恢复接收 / 连上已配对的接收端（开关在传音页「高级」里，默认开）
-        if (!CrashGuard.safeMode) com.taocrypt.micmask.link.LinkHub.onForeground()
     }
 }
 
 /** 外部分享/打开方式送进来的文件，界面取走后清空 */
 object SharedIn {
     val uris = kotlinx.coroutines.flow.MutableStateFlow<List<android.net.Uri>>(emptyList())
-    /** 这批文件是从「导入到 MicMask 音效包」分享 / 打开进来的 */
-    @Volatile var toSfx = false
 }

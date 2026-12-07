@@ -1,5 +1,6 @@
 import java.util.Properties
 import java.io.FileInputStream
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -85,26 +86,13 @@ android {
             excludes += "/META-INF/DEPENDENCIES"
         }
         jniLibs {
-            // 全量包体积已经很大，原生库保持压缩（解包到 lib 目录，不影响加载）
             useLegacyPackaging = true
         }
     }
 
-    // 全量包：把 model_assets/{models,tts} 一起打进 APK，用户装完首次启动自动导入。
-    // -PbundleModels=true   → 全量包（约 950 MB，懒人一键）
-    // 不加参数              → 轻量包（约 63 MB，开发调试用，模型自己 adb push）
-    val bundleModels = (project.findProperty("bundleModels") as String?)?.toBoolean() ?: false
     androidResources {
-        // 模型是已压缩过的二进制，再压一遍纯属浪费时间，还会让 openFd() 拿不到长度
-        noCompress += listOf("onnx", "bin", "data", "refbin")
+        noCompress += listOf("onnx", "bin", "data")
     }
-    if (bundleModels) {
-        sourceSets["main"].assets.srcDir("${rootProject.projectDir}/model_assets")
-    }
-    // 远程连接（Tailscale，实验，第 5 轮）：插件的 Kotlin 加载器 + 与传音协议的适配层（plugins/tailscale/kotlin，与电脑版共用同一份源码）；
-    // 插件库本身（.so）在线下载、不打包进 APK
-    // AGP 内置 Kotlin 不编译 java 源目录里的 .kt：必须加到 kotlin 源目录（第 5 轮只在 bt 副本里把文件复制进 app/src 编译过，CI 才暴露）
-    sourceSets["main"].kotlin.srcDir("${rootProject.projectDir}/plugins/tailscale/kotlin")
 }
 
 dependencies {
@@ -126,7 +114,7 @@ dependencies {
     implementation("top.yukonga.miuix.kmp:miuix-icons:0.9.4")
     implementation("top.yukonga.miuix.kmp:miuix-blur:0.9.4")
     implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.4")
-    // 录音 / 合成两页要用到 Mic、Stop、GraphicEq 这些不在 icons-core 里的图标
+    // 文件变声的录音和播放按钮使用扩展图标。
     implementation("androidx.compose.material:material-icons-extended")
 
     // Shizuku：以 shell 身份跑「麦克风注入」服务（AudioPolicy MIX_ROLE_INJECTOR）
@@ -142,37 +130,67 @@ dependencies {
     // 注意 README 写的 cn.enaium.webrtc:webrtc-aec3-kmp 坐标不存在；AAR 带 4 个 ABI 的 .so，上面 abiFilters 只留 arm64-v8a，
     // 发布的 .so 带调试段（约 12 MB），靠 CI 装了 NDK 时 AGP 的 strip 降到约 1.5 MB。许可见 NOTICE.md
     implementation("cn.enaium.webrtc.aec3:webrtc-aec3-kmp-android:1.0.3")
-    // 传音 MicMask 自有协议的 Opus 编解码：Concentus（libopus 纯 Java 移植，BSD-3-Clause），电脑版共用
-    implementation("io.github.jaredmdobson:concentus:1.0.2")
 
     // 声纹聚焦（Alkove Focus，可选功能默认关，Apache-2.0）：钉 0.5.0。AAR 带 arm64-v8a / x86_64 两个 .so，abiFilters 只留 arm64-v8a。
     // 模型（.alk）不打包，运行时按 AlkoveStore 里钉的 revision 下载；升级 SDK 时同步更新 AlkoveStore.MODELS。许可见 NOTICE.md
     implementation("ai.alkove:alkove:0.5.0")
 
-    // 传音二维码配对（Apache-2.0）：zxing core 生成 / 解码二维码；zxing-android-embedded 提供扫码界面（Camera1 预览，体积小，不引入 CameraX）。
-    // embedded 4.3.0 默认依赖 core 3.4.1，这里显式钉 3.5.3（同一 API，修复若干解码问题）。许可见 NOTICE.md
-    implementation("com.google.zxing:core:3.5.3")
-    implementation("com.journeyapps:zxing-android-embedded:4.3.0") { isTransitive = false }
-
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
 
-// 使用教程：构建时把 docs/manual.md 复制成生成的 assets/manual.md（只有一份源文件，App 内置副本永远与仓库一致）
-abstract class CopyManual : DefaultTask() {
-    @get:InputFile abstract val src: RegularFileProperty
-    @get:OutputDirectory abstract val outDir: DirectoryProperty
-    @TaskAction fun run() {
-        val d = outDir.get().asFile
-        d.mkdirs()
-        src.get().asFile.copyTo(File(d, "manual.md"), overwrite = true)
+// 使用教程、默认 HuBERT / RMVPE 和可选的其余 RVC 资源。
+abstract class PrepareAssets @javax.inject.Inject constructor(
+    private val files: org.gradle.api.file.FileSystemOperations,
+) : DefaultTask() {
+    @get:InputFile abstract val manual: RegularFileProperty
+    @get:InputFile abstract val hubert: RegularFileProperty
+    @get:InputFile abstract val hubertLicense: RegularFileProperty
+    @get:InputFile abstract val rmvpe: RegularFileProperty
+    @get:InputFile abstract val rmvpeLicense: RegularFileProperty
+    @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val models: ConfigurableFileCollection
+    @get:OutputDirectory abstract val output: DirectoryProperty
+
+    @TaskAction fun prepare() {
+        files.sync {
+            into(output.get().asFile)
+            from(manual)
+            from(hubert) { into("hubert") }
+            from(hubertLicense) { into("hubert"); rename { "LICENSE.txt" } }
+            from(rmvpe) { into("rmvpe") }
+            from(rmvpeLicense) { into("rmvpe"); rename { "LICENSE.txt" } }
+            from(models) { into("models") }
+        }
+        writeDigest(output.file("hubert/hubert_fp16.onnx").get().asFile)
+        writeDigest(output.file("rmvpe/rmvpe_q8.onnx").get().asFile)
+    }
+
+    private fun writeDigest(model: File) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        model.inputStream().use { input ->
+            val buffer = ByteArray(1 shl 20)
+            while (true) {
+                val size = input.read(buffer)
+                if (size < 0) break
+                digest.update(buffer, 0, size)
+            }
+        }
+        File(model.path + ".sha256").writeText(digest.digest().joinToString("") { "%02x".format(it) })
     }
 }
-val copyManual = tasks.register<CopyManual>("copyManual") {
-    src.set(rootProject.layout.projectDirectory.file("docs/manual.md"))
+val prepareAssets = tasks.register<PrepareAssets>("prepareAssets") {
+    manual.set(rootProject.layout.projectDirectory.file("docs/manual.md"))
+    hubert.set(rootProject.layout.projectDirectory.file("model_assets/hubert_fp16.onnx"))
+    hubertLicense.set(rootProject.layout.projectDirectory.file("notices/RVC-MIT.txt"))
+    rmvpe.set(rootProject.layout.projectDirectory.file("model_assets/rmvpe_q8.onnx"))
+    rmvpeLicense.set(rootProject.layout.projectDirectory.file("notices/Apache-2.0.txt"))
+    if (providers.gradleProperty("bundleModels").orNull.toBoolean()) {
+        models.from(rootProject.layout.projectDirectory.dir("model_assets/models").asFileTree)
+    }
 }
 androidComponents {
-    onVariants { v -> v.sources.assets?.addGeneratedSourceDirectory(copyManual, CopyManual::outDir) }
+    onVariants { v -> v.sources.assets?.addGeneratedSourceDirectory(prepareAssets, PrepareAssets::output) }
 }
 
 kotlin {

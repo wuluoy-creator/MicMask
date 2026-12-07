@@ -2,7 +2,7 @@ name: pages
 on:
   push:
     branches: [main]
-    paths: ["site/**", "docs/manual.md", "docs/desktop-manual.md", "docs/screenshots/**", "tools/site_en.py", "tools/site_version.py", ".github/workflows/pages.yml"]
+    paths: ["site/**", "docs/manual.md", "docs/desktop-manual.md", "tools/site_en.py", "tools/site_version.py", ".github/workflows/pages.yml"]
   # round16：正式版发布后重建一次，让 JSON-LD 的 softwareVersion 跟上（测试版 prerelease 不触发）
   release:
     types: [released]
@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: 组装站点
         run: |
-          mkdir -p _site/screenshots
+          mkdir -p _site
           cp -r site/. _site/
           python3 tools/site_en.py site/index.html _site/en.html
           # round16：JSON-LD softwareVersion = 最新正式版（GitHub Latest），取不到就不写（不影响部署）
@@ -31,7 +31,6 @@ jobs:
           cp docs/manual.md _site/manual.md
           # 电脑版手册（/desktop/manual 页面读它；文件还没合进 main 时页面自动改读 GitHub raw 上的分支版本）
           if [ -f docs/desktop-manual.md ]; then cp docs/desktop-manual.md _site/desktop/manual.md; fi
-          cp docs/screenshots/0*.png _site/screenshots/
           echo "micmask.taocrypt.com" > _site/CNAME
           touch _site/.nojekyll
       - uses: actions/configure-pages@v5

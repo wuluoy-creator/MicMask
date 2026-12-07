@@ -5,8 +5,8 @@ import android.media.MediaPlayer
 import java.io.File
 
 /**
- * 模型仓库「音色试听」播放器：MediaPlayer，媒体音量（USAGE_MEDIA），只在本机外放 / 耳机里响，不进变声链路、不送麦。
- * 不申请音频焦点（与音效包的页面试听 SoundPreview 一样），所以变声进行中也能播，不会打断注入或通话。
+ * 模型仓库「音色试听」播放器：MediaPlayer，媒体音量（USAGE_MEDIA），只在本机外放或耳机里播放。
+ * 不申请音频焦点，所以变声进行中也能播，不会打断注入或通话。
  * 同一时间只有一条：play 前先 stop。只在主线程调用。
  */
 object VoicePreviewPlayer {

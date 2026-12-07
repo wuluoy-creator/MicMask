@@ -1,6 +1,7 @@
 package com.taocrypt.micmask
 
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
 import java.io.File
 import java.io.FileOutputStream
@@ -26,6 +27,7 @@ import java.io.FileOutputStream
 object ModelStore {
 
     const val NET_G = "atri_net_g_t1024_q8.onnx"
+    /** 注入与旧版模型仓库沿用的 HuBERT 名称。 */
     const val HUBERT = "hubert_dyn8.onnx"
     const val RMVPE = "rmvpe_q8.onnx"
     /** FCPE 音高模型（可选，按需下载，见 FcpeStore）；不放进 [optional]，文件变声的模型列表里不显示 */
@@ -153,8 +155,14 @@ object ModelStore {
         return listOf(external, internal)
     }
 
-    /** 按文件名在候选目录里定位，找不到返回 null */
-    fun locate(ctx: Context, name: String): File? {
+    /** 按文件名查找模型。HuBERT 和 RMVPE 的逻辑名称由当前模型选择解析。 */
+    fun locate(ctx: Context, name: String): File? = when (name) {
+        HUBERT -> HubertStore.selected(ctx)
+        RMVPE -> RmvpeStore.selected(ctx)
+        else -> locateInstalled(ctx, name)
+    }
+
+    internal fun locateInstalled(ctx: Context, name: String): File? {
         val dirs = candidateDirs(ctx)
         val marker = File(internalDir(ctx), ".pth-ready/voice")
         if (marker.isFile && PthInstall.suffixes.any(name::endsWith)) {
@@ -179,7 +187,7 @@ object ModelStore {
     class Status(
         val items: List<Item>,
     ) {
-        val ready: Boolean get() = required.all { name -> items.first { it.name == name }.present }
+        val ready: Boolean get() = items.all { !it.required || it.present }
     }
 
     class Item(val name: String, val present: Boolean, val sizeBytes: Long, val required: Boolean)
@@ -187,7 +195,7 @@ object ModelStore {
     fun status(ctx: Context): Status {
         val items = (required.map { it to true } + optional.map { it to false }).map { (n, req) ->
             val f = locate(ctx, n)
-            Item(n, f != null, f?.length() ?: 0L, req)
+            Item(f?.name ?: n, f != null, f?.length() ?: 0L, req)
         }
         return Status(items)
     }
@@ -197,11 +205,8 @@ object ModelStore {
     /**
      * 把打包进 APK 的模型释放到工作目录 —— 「装完就能用」的关键一环。
      *
-     * 只在**全量包**（`model_assets/models/` 里有东西）时才有活干；
-     * 轻量包 assets 里没有 models/ 目录，这里会立刻返回 0，不影响原来的 adb push 流程。
-     *
-     * 已存在且大小一致的文件直接跳过 —— 所以重复调用是幂等的，
-     * 用户自己替换过的模型也不会被覆盖。
+     * 常规 APK 释放内置 HuBERT 和 RMVPE。全量包额外释放 `model_assets/models/` 中的模型，
+     * 大小一致的可选模型直接跳过。
      *
      * @param onProgress 已复制文件数 / 总文件数 的回调（切后台线程前会调到 UI）
      * @return 实际复制的文件数
@@ -210,17 +215,23 @@ object ModelStore {
         ctx: Context,
         onProgress: ((done: Int, total: Int, name: String) -> Unit)? = null,
     ): Int {
-        val names = try {
-            ctx.assets.list("models")?.filter { !it.isNullOrBlank() }?.sorted() ?: emptyList()
-        } catch (e: Exception) {
-            emptyList()
-        }
-        if (names.isEmpty()) return 0
-
-        val dir = Dirs.extOrInternal(externalDir(ctx), internalDir(ctx), "导入内置模型")   // 外部建不出改用内部（查找两处都认）
+        val names = runCatching { ctx.assets.list("models") }.getOrNull().orEmpty().filter { it.isNotBlank() }.sorted()
+        val hasHubert = HubertStore.hasBundled(ctx)
+        val hasRmvpe = RmvpeStore.hasBundled(ctx)
+        val total = names.size + (if (hasHubert) 1 else 0) + (if (hasRmvpe) 1 else 0)
         var done = 0
         var copied = 0
+        if (hasHubert) {
+            if (HubertStore.prepareBundled(ctx) { onProgress?.invoke(done, total, tr("正在释放内置 HuBERT…")) }) copied++
+            done++
+        }
+        if (hasRmvpe) {
+            if (RmvpeStore.prepareBundled(ctx) { onProgress?.invoke(done, total, tr("正在释放内置 RMVPE…")) }) copied++
+            done++
+        }
+        if (names.isEmpty()) return copied
 
+        val dir = Dirs.extOrInternal(externalDir(ctx), internalDir(ctx), "导入内置模型")
         for (n in names) {
             val dst = File(dir, n)
             val assetSize = assetSizeOf(ctx, "models/$n")
@@ -229,7 +240,7 @@ object ModelStore {
             val upToDate = dst.exists() && dst.length() > 1024 &&
                 (assetSize <= 0 || dst.length() == assetSize)
             if (upToDate) {
-                onProgress?.invoke(done, names.size, n)
+                onProgress?.invoke(done, total, n)
                 continue
             }
             try {
@@ -243,7 +254,7 @@ object ModelStore {
                 // 半截文件必须删掉，否则下次会被当成「已存在」而永久损坏
                 runCatching { if (dst.exists()) dst.delete() }
             }
-            onProgress?.invoke(done, names.size, n)
+            onProgress?.invoke(done, total, n)
         }
         return copied
     }
@@ -261,13 +272,38 @@ object ModelStore {
         -1L
     }
 
-    /** assets 里是否带了模型（= 这是全量包） */
+    /** assets 里是否带了内置或可选模型。 */
     fun hasBundledModels(ctx: Context): Boolean = try {
-        !ctx.assets.list("models").isNullOrEmpty()
+        HubertStore.hasBundled(ctx) || RmvpeStore.hasBundled(ctx) || !ctx.assets.list("models").isNullOrEmpty()
     } catch (e: Exception) {
         false
     }
 
     fun externalRootHint(): String =
         Environment.getExternalStorageDirectory().absolutePath
+}
+internal fun bundledModelSize(ctx: Context, asset: String): Long =
+    runCatching { ctx.assets.openFd(asset).use { it.length } }.getOrDefault(-1L)
+
+internal fun prepareBundledModel(ctx: Context, asset: String, target: File, onCopy: () -> Unit): Boolean {
+    val size = bundledModelSize(ctx, asset)
+    if (size <= 1024) return false
+    val sha = ctx.assets.open("$asset.sha256").bufferedReader().use { it.readText().trim() }
+    val stamp = File(target.path + ".sha256")
+    if (target.length() == size && runCatching { stamp.readText() }.getOrNull() == sha) return false
+    onCopy()
+    writeAtomic(target) { tmp ->
+        ctx.assets.open(asset).use { input -> tmp.outputStream().use { input.copyTo(it, 1 shl 20) } }
+        check(tmp.length() == size && QnnPack.sha256(tmp) == sha) { "${target.name} SHA-256 mismatch" }
+    }
+    writeAtomic(stamp) { it.writeText(sha) }
+    return true
+}
+
+internal fun installFeatureModel(ctx: Context, uri: Uri, target: File, validate: (File) -> Unit) {
+    writeAtomic(target) { tmp ->
+        val input = ctx.contentResolver.openInputStream(uri) ?: error(tr("无法读取所选文件"))
+        input.use { stream -> tmp.outputStream().use { stream.copyTo(it, 1 shl 20) } }
+        validate(tmp)
+    }
 }

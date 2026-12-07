@@ -17,7 +17,7 @@ import com.taocrypt.micmask.R
 import com.taocrypt.micmask.tr
 
 /**
- * 模型/TTS/素材下载期间的前台服务：常驻进度通知 + 部分唤醒锁。
+ * 模型下载期间的前台服务：常驻进度通知 + 部分唤醒锁。
  * 小米 M332BF、2604FRK1EC、一加 PJD110 上切到后台下载就断（SocketException / 模型下载失败），
  * 推断是后台应用被限网/冻结；前台服务期间应用不算后台（alpha.7）。
  * 下载本身仍在 ViewModel 协程里，这里只负责「保活 + 显示进度」。

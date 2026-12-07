@@ -6,6 +6,8 @@ import com.taocrypt.micmask.tr
 import android.content.Context
 import com.taocrypt.micmask.L
 import com.taocrypt.micmask.ModelStore
+import com.taocrypt.micmask.HubertStore
+import com.taocrypt.micmask.RmvpeStore
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -47,13 +49,7 @@ object ModelRepo {
     ) {
         val totalSize: Long get() = files.sumOf { it.size }
     }
-    /** 语音包素材：清单 "sounds":[{"pack":"综艺","name":"掌声","url":"sounds/综艺/掌声.mp3","sha256":"…","size":123}] */
-    data class RSound(val pack: String, val name: String, val url: String, val sha256: String, val size: Long) {
-        val id: String get() = "$pack/$name"
-    }
-    /** TTS（GPT-SoVITS）文件：清单 "tts":[{"name":"bert.onnx","path":"bert.onnx"|"ref/ref_joy.refbin","url":"tts/…","sha256":"…","size":1}] */
-    data class RTts(val path: String, val url: String, val sha256: String, val size: Long, val parts: List<String> = emptyList())
-    data class Manifest(val base: List<RFile>, val models: List<RModel>, val sounds: List<RSound> = emptyList(), val tts: List<RTts> = emptyList(),
+    data class Manifest(val base: List<RFile>, val models: List<RModel>,
                         /** 文件变声（句级）：完整合成器 + 检索索引，清单 "file":[…] */
                         val file: List<RFile> = emptyList(),
                         /** 可选音高模型（FCPE），清单 "pitch":[…]；fetchAll 不去重，按仓库顺序保留各仓库的条目，下载时依次回退 */
@@ -61,9 +57,7 @@ object ModelRepo {
                         /** fetchAll：拿不到的仓库及原因 */
                         val errors: List<String> = emptyList(),
                         /** 可选：顶层 "previewSource"（试听用的原声），没有为 null */
-                        val previewSource: VoicePreview.Source? = null) {
-        val ttsSize: Long get() = tts.sumOf { it.size }
-    }
+                        val previewSource: VoicePreview.Source? = null)
 
     /**
      * after-211：自动修正用户填的仓库地址（添加 / 修改仓库时用）：
@@ -157,7 +151,7 @@ object ModelRepo {
     }
 
     /**
-     * 多仓库：逐个拉清单后合并。音色按 id、素材按 pack/name、base/文件变声/TTS 按文件名去重，靠前的仓库优先。
+     * 多仓库：逐个拉清单后合并。音色按 id、基础模型和文件变声模型按文件名去重，靠前的仓库优先。
      * 单个仓库失败不影响其它，原因放进 errors；全部失败才抛异常。
      */
     fun fetchAll(inputs: List<String>): Manifest {
@@ -176,7 +170,7 @@ object ModelRepo {
         val srcs = ok.mapNotNull { it.previewSource }
         val previewSource = srcs.firstOrNull()?.let { s -> s.copy(clips = s.clips.mapValues { (k, c) -> VoicePreview.withMirrors(c, srcs.mapNotNull { it.clips[k] }) }) }
         return Manifest(base = merge({ it.base }, { it.name }), models = models,
-            sounds = merge({ it.sounds }, { it.id }), tts = merge({ it.tts }, { it.path }), file = merge({ it.file }, { it.name }),
+            file = merge({ it.file }, { it.name }),
             pitch = ok.flatMap { it.pitch }, errors = err, previewSource = previewSource)
     }
 
@@ -210,8 +204,8 @@ object ModelRepo {
         if (t.startsWith("version https://git-lfs")) return Check(mu, tr("models.json 是 LFS 指针，请不要用 LFS 存清单"))
         val root = try { JSONObject(t) } catch (e: Exception) { return Check(mu, tr("models.json 不是合法的 JSON：{0}", e.message ?: "")) }
         val m = try { parse(mu, t) } catch (e: Exception) { return Check(mu, tr("清单字段缺失或类型不对：{0}", e.message ?: "")) }
-        val total = m.models.size + m.sounds.size + m.base.size + m.tts.size + m.file.size + m.pitch.size
-        if (total == 0) return Check(mu, tr("清单里没有任何内容（models、sounds、base 等都为空或缺失）"))
+        val total = m.models.size + m.base.size + m.file.size + m.pitch.size
+        if (total == 0) return Check(mu, tr("清单里没有任何内容（models、base 等都为空或缺失）"))
         val w = ArrayList<String>()
         val ids = m.models.groupBy { it.id }.filter { it.value.size > 1 }.keys
         if (ids.isNotEmpty()) w += tr("音色 id 重复：{0}（只会显示第一个）", ids.take(3).joinToString("、"))
@@ -219,7 +213,7 @@ object ModelRepo {
         val all = m.models.flatMap { it.files } + m.base + m.file + m.pitch
         all.filter { it.sha256.isEmpty() }.takeIf { it.isNotEmpty() }?.let { l -> w += tr("{0} 个文件没写 sha256，下载后无法校验：{1}", l.size, l.take(3).joinToString("、") { it.name }) }
         all.filter { it.size <= 0L }.takeIf { it.isNotEmpty() }?.let { l -> w += tr("{0} 个文件没写 size，进度和完整性无法判断：{1}", l.size, l.take(3).joinToString("、") { it.name }) }
-        val sum = tr("{0} 个音色，{1} 个素材，基础文件 {2} 个", m.models.size, m.sounds.size, m.base.size)
+        val sum = tr("{0} 个音色，基础文件 {1} 个", m.models.size, m.base.size)
         return Check(mu, warnings = w, summary = sum)
     }
 
@@ -250,24 +244,12 @@ object ModelRepo {
                 o.optString("gender", "").lowercase().let { if (it in setOf("female", "male", "anime")) it else "other" },
                 preview = clips(o.optJSONObject("preview")))
         }
-        val ss = root.optJSONArray("sounds")
-        val sounds = if (ss == null) emptyList() else (0 until ss.length()).map { i ->
-            val o = ss.getJSONObject(i); val raw = o.getString("url")
-            RSound(o.optString("pack", "仓库"), o.optString("name", raw.substringAfterLast('/').substringBeforeLast('.')),
-                abs(raw), o.optString("sha256", ""), o.optLong("size", 0L))
-        }
-        val ta = root.optJSONArray("tts")
-        val tts = if (ta == null) emptyList() else (0 until ta.length()).map { i ->
-            val o = ta.getJSONObject(i); val raw = o.getString("url")
-            RTts(o.optString("path", o.optString("name")), abs(raw),
-                o.optString("sha256", ""), o.optLong("size", 0L), parts(o))
-        }
         val pitch = files(root.optJSONArray("pitch"))
         val previewSource = root.optJSONObject("previewSource")?.let { o ->
-            VoicePreview.Source(o.optString("text", ""), o.optString("license", ""), o.optString("tts", ""), clips(o))
+            VoicePreview.Source(o.optString("text", ""), o.optString("license", ""), clips(o))
         }?.takeIf { it.clips.isNotEmpty() }
-        L.i("模型仓库 $mu：${models.size} 个音色，基础文件 ${root.optJSONArray("base")?.length() ?: 0} 个，素材 ${sounds.size} 个，TTS ${tts.size} 个，音高模型 ${pitch.size} 个，试听 ${models.count { it.preview.isNotEmpty() }} 个")
-        return Manifest(files(root.optJSONArray("base")), models, sounds, tts, files(root.optJSONArray("file")), pitch, previewSource = previewSource)
+        L.i("模型仓库 $mu：${models.size} 个音色，基础文件 ${root.optJSONArray("base")?.length() ?: 0} 个，音高模型 ${pitch.size} 个，试听 ${models.count { it.preview.isNotEmpty() }} 个")
+        return Manifest(files(root.optJSONArray("base")), models, files(root.optJSONArray("file")), pitch, previewSource = previewSource)
     }
 
     /** 本地是否已装该音色（至少一个合成器文件在） */
@@ -288,7 +270,9 @@ object ModelRepo {
         // 基础文件：缺的下；App 自己下到内部目录、但大小和清单不符的（仓库更新过，如 hubert 加了 v1 特征输出）也重下
         val inner = ModelStore.internalDir(ctx)
         val need = man.base.filter { b ->
-            val cur = ModelStore.locate(ctx, b.name)
+            if (b.name == ModelStore.HUBERT && (HubertStore.hasBundled(ctx) || HubertStore.selected(ctx) != null)) return@filter false
+            if (b.name == ModelStore.RMVPE && (RmvpeStore.hasBundled(ctx) || RmvpeStore.usesCustom(ctx))) return@filter false
+            val cur = ModelStore.locateInstalled(ctx, b.name)
             cur == null || (b.size > 0 && cur.parentFile == inner && cur.length() != b.size)
         } + (if (onlyMissing) m.files.filter { ModelStore.locate(ctx, it.name) == null } else m.files)
         if (onlyMissing) L.i("补全音色 ${m.id}：缺 ${need.joinToString { it.name }}")
@@ -319,48 +303,6 @@ object ModelRepo {
     fun downloadFileModel(ctx: Context, man: Manifest, progress: (Float, String) -> Unit) {
         require(man.file.isNotEmpty()) { tr("仓库里没有句级模型") }
         download(ctx, man, RModel("file", tr("句级模型"), "", "", "", man.file), progress = progress)
-    }
-
-    /** TTS 文件名白名单（含 ref/ 子目录），防止清单写出奇怪路径 */
-    private val TTS_RE = Regex("^(?:[\\w.]+\\.(?:onnx|data|txt)|ref/[\\w.]+\\.(?:refbin|txt))$")
-
-    /** 下载全部 TTS 文件到 [dst]（缺的、大小或校验不符的才下）。 */
-    fun downloadTts(man: Manifest, dst: File, progress: (Float, String) -> Unit) {
-        require(man.tts.isNotEmpty()) { tr("仓库里没有 TTS 模型") }
-        man.tts.forEach { require(TTS_RE.matches(it.path)) { tr("清单里的 TTS 路径不合法：{0}", it.path) } }
-        val total = man.ttsSize.coerceAtLeast(1L)
-        var done = 0L
-        for (f in man.tts) {
-            val out = File(dst, f.path).also { it.parentFile?.mkdirs() }
-            if (out.exists() && f.size > 0 && out.length() == f.size && (f.sha256.isEmpty() || sha256(out) == f.sha256.lowercase())) {
-                done += f.size; progress(done.toFloat() / total, f.path); continue
-            }
-            receive(f.parts.ifEmpty { listOf(f.url) }, out, f.size, f.sha256) { bytes ->
-                progress(((done + bytes).toFloat() / total).coerceAtMost(1f), f.path)
-            }
-            done += out.length()
-            L.i("TTS 下载完成 ${f.path} ${out.length() / 1048576}MB")
-        }
-        progress(1f, "")
-    }
-
-    /** 下载一个素材并解码进语音包 */
-    fun downloadSound(ctx: Context, s: RSound): com.taocrypt.micmask.SoundBoard.Sound {
-        val tmp = File(ctx.cacheDir, "sfx_${System.currentTimeMillis()}.${s.url.substringAfterLast('.').take(5)}")
-        val md = MessageDigest.getInstance("SHA-256")
-        val c = open(s.url)
-        try { c.inputStream.use { ins -> tmp.outputStream().use { out ->
-            val b = ByteArray(1 shl 16); var tot = 0L
-            while (true) { val n = ins.read(b); if (n < 0) break; out.write(b, 0, n); md.update(b, 0, n); tot += n
-                if (tot > 200L shl 20) throw java.io.IOException(tr("素材过大")) }
-        } } } finally { c.disconnect() }
-        try {
-            checkLfs(tmp)
-            val hex = md.digest().joinToString("") { "%02x".format(it) }
-            if (s.sha256.isNotEmpty() && hex != s.sha256.lowercase()) throw java.io.IOException(tr("{0} 校验失败", s.name))
-            return if (tmp.name.endsWith(".mim3", true)) com.taocrypt.micmask.SoundBoard.importMim3(ctx, tmp, s.name).first()
-                   else com.taocrypt.micmask.SoundBoard.importFile(ctx, tmp, s.pack, s.name)
-        } finally { tmp.delete() }
     }
 
     /**

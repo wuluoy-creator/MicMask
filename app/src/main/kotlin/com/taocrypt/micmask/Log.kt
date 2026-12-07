@@ -43,20 +43,19 @@ object L {
     /** 每写一行 +1，查看器据此判断有无新日志 */
     @Volatile var version = 0L; private set
 
-    /** 一条日志。cat = 分类（变声/注入/TTS/音频/模型/界面/服务/系统/其他） */
+    /** 一条日志。cat = 分类（变声/注入/音频/模型/界面/服务/系统/其他） */
     class Entry(val seq: Long, val time: String, val level: Char, val cat: String, val thread: String, val msg: String) {
         fun line() = "$time $level [$thread] {$cat} $msg"
     }
 
-    val CATS = listOf("变声", "注入", "TTS", "音频", "模型", "界面", "服务", "系统", "其他")
+    val CATS = listOf("变声", "注入", "音频", "模型", "界面", "服务", "系统", "其他")
     private val catCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private fun catOf(cls: String): String = catCache.getOrPut(cls) {
         val n = cls.substringAfterLast('.').substringBefore('$')
         when {
             n in setOf("LiveRvc", "VcEngine", "Recorder", "RvcEngine") || n.startsWith("Rvc") -> "变声"
             n in setOf("MicInjector", "InjectorService", "ShellMain") -> "注入"
-            n.startsWith("Tts") || n == "RefFeatureStore" -> "TTS"
-            n in setOf("SoundBoard", "SpeakerSfx", "HeadsetLoopTest", "VoiceSender", "FloatingPlayService") || n.contains("Audio") -> "音频"
+            n.contains("Audio") -> "音频"
             n.startsWith("Model") -> "模型"
             n == "MainViewModel" || n == "MainActivity" || cls.contains(".ui") -> "界面"
             n.endsWith("Service") -> "服务"

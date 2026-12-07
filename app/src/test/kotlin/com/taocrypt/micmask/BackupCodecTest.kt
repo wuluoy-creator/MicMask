@@ -25,10 +25,10 @@ class BackupCodecTest {
     @Test
     fun keyFilter() {
         // 用户设置进包
-        for (k in listOf("voice", "user_presets_1", "user_presets_2", "repos", "repoUrl", "alias_atri48", "voiceOrder", "fx", "lang", "mode", "fold_vp", "link_code", "link_saved", "upd_mirrors", "lf_right", "ai_index_cap", "zyg_targets"))
+        for (k in listOf("voice", "repos", "repoUrl", "alias_atri48", "voiceOrder", "lang", "mode", "fold_vp", "live_targets", "ai_gain", "pitch", "upd_mirrors", "lf_right", "ai_index_cap", "zyg_targets"))
             check(BackupCodec.keepPrefKey("micmask", k)) { "应备份 $k" }
         // 运行态 / 设备标识 / 缓存 / 迁移标记不进包
-        for (k in listOf("_migrated", "routeMigrated", "cal_epoch", "consent_v", "gh_stars", "sponsors_json", "upd_mirror_cache", "self_ok", "link_dev_id", "bench_atri48", "slot_dismiss_home", "slot_seen", "shell_noroute", "shizuku_compat", "lf_x", "float_y", "ts_ok", "sfx_builtin_ver"))
+        for (k in listOf("_migrated", "routeMigrated", "cal_epoch", "consent_v", "gh_stars", "sponsors_json", "upd_mirror_cache", "self_ok", "link_dev_id", "bench_atri48", "slot_dismiss_home", "slot_seen", "shell_noroute", "shizuku_compat", "lf_x", "float_y", "ts_ok", "sfx_builtin_ver", "user_presets_1", "fx", "pitch_semis", "ttsSpeed", "link_code", "ai_postfx", "qqInjectTarget"))
             check(!BackupCodec.keepPrefKey("micmask", k)) { "不应备份 $k" }
         // 不认识的 prefs 文件（如 beacon，里面有安装 ID）整个不备份
         check(!BackupCodec.keepPrefKey("beacon", "iid"))
@@ -37,14 +37,14 @@ class BackupCodecTest {
 
     @Test
     fun fileFilterExcludesModels() {
-        check(BackupCodec.keepFile("sounds", "本地/掌声.pcm"))
-        check(BackupCodec.keepFile("sounds", "效果包/我的音效.pcm"))
+        check(!BackupCodec.keepFile("sounds", "本地/掌声.pcm"))
+        check(!BackupCodec.keepFile("sounds", "效果包/我的音效.pcm"))
         check(!BackupCodec.keepFile("sounds", "效果包/大笑.pcm")) { "App 自带预设音效不进包" }
         check(BackupCodec.keepFile("voiceprint", "voiceprint.bin")) { "声纹数据 .bin 要备份" }
         check(BackupCodec.keepFile("voiceprint", "alkove-voiceprint.json"))
-        check(BackupCodec.keepFile("tts_library", "index.tsv"))
+        check(!BackupCodec.keepFile("tts_library", "index.tsv"))
         for (n in listOf("a.onnx", "x.pth", "y.index", "alkove-focus-1.alk", "t2s_shared.data", "libfoo.so"))
-            check(!BackupCodec.keepFile("sounds", n)) { "模型 / 权重不进包：$n" }
+            check(!BackupCodec.keepFile("voiceprint", n)) { "模型 / 权重不进包：$n" }
         check(!BackupCodec.keepFile("models", "atri48_stream_qdq.onnx")) { "不认识的根（models）不进包" }
         check(!BackupCodec.keepFile("voiceprint", "voiceprint.bin.tmp"))
     }
@@ -56,7 +56,7 @@ class BackupCodecTest {
         check(BackupCodec.safeEntry("files/models/a.onnx") == null)
         check(BackupCodec.safeEntry("prefs/beacon.json") == null)
         check(BackupCodec.safeEntry("prefs/micmask.json") == BackupCodec.Entry.Prefs("micmask"))
-        check(BackupCodec.safeEntry("files/sounds/本地/a.pcm") == BackupCodec.Entry.Data("sounds", "本地/a.pcm"))
+        check(BackupCodec.safeEntry("files/voiceprint/voiceprint.bin") == BackupCodec.Entry.Data("voiceprint", "voiceprint.bin"))
         // 整包里带穿越条目：拒绝，且不在暂存目录外写任何东西
         val d = tmp()
         try {
@@ -97,9 +97,9 @@ class BackupCodecTest {
             val bo = ByteArrayOutputStream()
             val m = BackupCodec.pack(bo, "2.1.1", 182, 1764800000000, "2026-12-04T00:30:00+08:00",
                 mapOf("micmask" to main, "live" to live, "ui" to ui, "beacon" to mapOf("iid" to "SECRET")), files)
-            check(m.prefs == mapOf("micmask" to 8, "live" to 3, "ui" to 3)) { "键数：${m.prefs}" }
-            check(m.roots.keys == BackupCodec.ROOTS.toSet() && m.roots["sounds"]!!.files == 1) { "根：${m.roots.mapValues { it.value.files }}" }
-            check(m.counts["userPresets"] == 2 && m.counts["repos"] == 1 && m.counts["voiceAliases"] == 1) { "计数：${m.counts}" }
+            check(m.prefs == mapOf("micmask" to 7, "live" to 3, "ui" to 3)) { "键数：${m.prefs}" }
+            check(m.roots.keys == BackupCodec.ROOTS.toSet() && m.roots["voiceprint"]!!.files == 1) { "根：${m.roots.mapValues { it.value.files }}" }
+            check(m.counts["repos"] == 1 && m.counts["voiceAliases"] == 1) { "计数 ${m.counts}" }
             // zip 里不能有排除项
             val names = ZipInputStream(ByteArrayInputStream(bo.toByteArray())).use { z -> generateSequence { z.nextEntry?.name }.toList() }
             check(names.first() == "manifest.json")
@@ -116,7 +116,7 @@ class BackupCodecTest {
             check(u.prefs["micmask"]!!["ai_gain"] is Float && u.prefs["micmask"]!!["big"] is Long && u.prefs["micmask"]!!["threads"] is Int)
             check(u.prefs["live"] == mapOf("voice" to "myvoice", "alias_myvoice" to "我的声音", "aec" to true))
             check(u.prefs["ui"] == ui)
-            check(u.files["sounds"] == listOf("本地/掌声 (2).pcm"))
+            check(u.files == mapOf("voiceprint" to listOf("voiceprint.bin")))
             for (fi in files.filter { BackupCodec.keepFile(it.root, it.rel) })
                 check(File(st, "${fi.root}/${fi.rel}").readBytes().contentEquals(fi.file.readBytes())) { "文件往返不一致：${fi.rel}" }
             println("BackupCodec: key filter, model exclusion, traversal rejection and round trip passed (${bo.size()} bytes).")
@@ -134,10 +134,30 @@ class BackupCodecTest {
                 "files/future/x.bin" to byteArrayOf(1), "extra/readme.txt" to byteArrayOf(2), "files/sounds/本地/a.pcm" to byteArrayOf(3, 4))
             val u = BackupCodec.unpack(ByteArrayInputStream(z), File(d, "s"))
             check(u.manifest.formatVersion == 9 && u.manifest.appVersionCode == 999L)
-            check(u.manifest.roots.keys == setOf("sounds"))
+            check(u.manifest.roots.isEmpty())
             check(u.prefs.keys == setOf("micmask") && u.prefs["micmask"] == mapOf("voice" to "v1", "ok" to setOf("a", "b"))) { "${u.prefs}" }
-            check(u.ignored == 3) { "ignored=${u.ignored}" }
+            check(u.ignored == 4) { "ignored=${u.ignored}" }
             check(MiniJson.parse("""{"a":"\u4e2d\n","b":[true,false,null,-1.5e2]}""") == mapOf("a" to "中\n", "b" to listOf(true, false, null, -150.0)))
         } finally { d.deleteRecursively() }
+    }
+    @Test
+    fun restoresOnlySupportedDataFromOldBackup() {
+        val folder = tmp()
+        try {
+            val manifest = """{"format":"micmask-backup","formatVersion":1,"roots":{"sounds":{"files":1},"tts_library":{"files":1},"voiceprint":{"files":1}}}"""
+            val prefs = BackupCodec.prefsJson(mapOf(
+                "qqInjectTarget" to "com.example.chat", "ai_gain" to 4f, "pitch" to 7f,
+                "link_saved" to "pairing", "user_presets_1" to "[]", "ttsSpeed" to 1f,
+            ))
+            val data = zip("manifest.json" to manifest.toByteArray(), "prefs/micmask.json" to prefs.toByteArray(),
+                "files/sounds/local/test.pcm" to byteArrayOf(1), "files/tts_library/test.wav" to byteArrayOf(2),
+                "files/voiceprint/voiceprint.bin" to byteArrayOf(3))
+            val result = BackupCodec.unpack(ByteArrayInputStream(data), folder)
+            check(result.prefs["micmask"] == mapOf("live_targets" to "com.example.chat", "ai_gain" to 4f, "pitch" to 7f))
+            check(result.manifest.roots.keys == setOf("voiceprint"))
+            check(result.files == mapOf("voiceprint" to listOf("voiceprint.bin")))
+            check(File(folder, "voiceprint/voiceprint.bin").readBytes().contentEquals(byteArrayOf(3)))
+            check(!File(folder, "sounds").exists() && !File(folder, "tts_library").exists())
+        } finally { folder.deleteRecursively() }
     }
 }

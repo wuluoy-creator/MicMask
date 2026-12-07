@@ -9,7 +9,7 @@ import java.io.File
  *  - 模型：torchfcpe 0.0.4 自带的 fcpe_c_v001（MIT，© 2023 CN_ChiTu，https://github.com/CNChTu/FCPE），
  *    由 MicMask 导出为 ONNX 并做 INT8（静态 QDQ）量化：输入 mel [1,T,128] → 输出 salience [1,T,360]。
  *    mel 前端与解码在 core/Fcpe.kt。
- *  - 和 HuBERT / RMVPE 一样只从用户自己添加的模型仓库（设置 → 模型仓库）下载，App 里不写死地址：
+ *  - 从用户自己添加的模型仓库（实时 → 模型仓库 → 仓库管理）下载，App 里不写死地址：
  *    清单 models.json 的 "pitch" 段（见 ModelRepo），sha256 / 大小以清单为准并校验；多个仓库按仓库顺序优先、
  *    同一 sha256 的条目依次回退。不放 base 段：旧版会把 base 当成所有音色必下的基础文件。
  *    官方仓库目前的文件：14,787,314 B，sha256 46c0e81a0d115e068f49df8d957fb29cc19d7e101b23013ce933e190de84f7e6。

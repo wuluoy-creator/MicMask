@@ -21,7 +21,7 @@ import java.util.Locale
  *    API 30+ 再用 ApplicationExitInfo 核对那个 pid 的退出原因（CRASH / CRASH_NATIVE / ANR / 自行退出且 status≠0，
  *    后者是 Go 运行时 panic 的退出方式），用户划掉、系统清理不算；API 26–29 没有退出原因，标记还在就算。
  *  - 连续 2 次启动崩溃 → 本次自动安全模式；也可从崩溃提示 / 桌面长按快捷方式选「以安全模式启动」（crash/safe_once，用一次）。
- *    安全模式：不自动启动 Tailscale 插件、不恢复悬浮窗、传音不自动连接 / 接收。
+ *    安全模式：不自动恢复悬浮窗。
  *  - 未捕获 Java 异常：同步写崩溃报告。原生崩溃 / ANR / 异常退出：下次启动（或 :crash 进程）从 ApplicationExitInfo 取原因与
  *    tombstone / traces 摘要（getTraceInputStream），连同最近日志尾部写崩溃报告。
  *  - 崩溃报告三处各一份：files/crash/（App 内导出用）、Android/data/<包名>/files/crash/（免权限）、
@@ -31,7 +31,6 @@ import java.util.Locale
  * 这里只用 Android 框架与 java.*，不碰引擎 / 注入 / 插件 / Compose，主进程和 :crash 进程都能安全调用。
  */
 object CrashGuard {
-    const val COMP_TAILSCALE = "tailscale"
 
     /** 本进程是否安全模式（主进程在 MainActivity.onCreate 里决定） */
     @Volatile var safeMode = false; private set
@@ -76,7 +75,7 @@ object CrashGuard {
         write(f(c, "streak"), streak.toString())
         if (f(c, "safe_once").let { it.exists() && it.delete() }) safeMode = true
         if (streak >= 2) { safeMode = true; autoSafe = true }
-        if (safeMode) L.w("安全模式启动：${if (autoSafe) "连续 $streak 次启动崩溃，自动进入" else "用户选择"}；本次不自动启动插件、不恢复悬浮窗、传音不自动连接")
+        if (safeMode) L.w("安全模式启动：${if (autoSafe) "连续 $streak 次启动崩溃，自动进入" else "用户选择"}；本次不自动恢复悬浮窗")
         val prompt = crashed && !f(c, "prompted_${prev.hashCode()}").exists()
         if (prompt) {
             write(f(c, "prompted_${prev.hashCode()}"), "1")
@@ -219,13 +218,11 @@ object CrashGuard {
 
     /** 从堆栈 / tombstone 字符串猜涉及的组件 */
     fun componentOf(s: String): String = when {
-        s.contains("libmicmask_tailscale") || s.contains("micmask.ts.") || s.contains("LinkTailscale") || s.contains("tailscale", true) -> "Tailscale 插件"
         s.contains("libmicmask_vocoder") || s.contains("NeonVocoder") -> "NEON 声码器"
         s.contains("libQnn") || s.contains("Qnn") -> "QNN NPU"
         s.contains("onnxruntime") -> "ONNX Runtime"
         s.contains("alkove", true) -> "声纹聚焦（Alkove）"
         s.contains("aec3", true) || s.contains("webrtc", true) -> "软件回声消除（AEC3）"
-        s.contains("micmask.link.") -> "传音"
         s.contains("micmask.inject.") -> "注入"
         s.contains("micmask.ui2.") || s.contains("androidx.compose") -> "界面"
         else -> "未知"
@@ -264,7 +261,6 @@ object CrashGuard {
             append("ABI：").append(Build.SUPPORTED_ABIS.joinToString(",")).append("\n\n")
             append(body).append('\n')
             append("\n--- 最近日志（尾部）---\n").append(logTail(c, 200)).append('\n')
-            tsTail(c)?.let { append("\n--- Tailscale 插件进程 stderr / 日志（尾部）---\n").append(it).append('\n') }
         }
         val where = ArrayList<String>()
         val d = dir(c)
@@ -299,10 +295,6 @@ object CrashGuard {
         // 当前会话文件可能刚建、几乎是空的：取最近两个
         lf.take(2).reversed().joinToString("\n") { f -> "## ${f.name}\n" + tail(f, lines) }
     }.getOrDefault("（读不到日志）")
-
-    private fun tsTail(c: Context): String? = listOf("tailscale-stderr.log", "tailscale-plugin.log").mapNotNull { n ->
-        File(File(c.filesDir, "logs"), n).takeIf { it.isFile && it.length() > 0 }?.let { "## $n\n" + tail(it, 80) }
-    }.joinToString("\n").ifEmpty { null }
 
     fun tail(f: File, lines: Int): String = runCatching {
         java.io.RandomAccessFile(f, "r").use { raf ->

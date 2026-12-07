@@ -1,5 +1,7 @@
 package com.taocrypt.micmask.backup
 
+import com.taocrypt.micmask.LegacyFeatureData
+
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -20,8 +22,8 @@ import java.util.zip.ZipOutputStream
  * ```
  *
  * ## 备什么、不备什么
- * 「用户自定义的全部内容，不含模型」：三个配置文件 [PREF_FILES] 里除 [keepPrefKey] 排除项外的所有键（新版本加的键默认也备份），
- * 加上 [ROOTS] 三个目录里用户添加/录入的文件。模型、权重、日志、崩溃、输出、录音、手册缓存、插件、各种缓存一律不进包。
+ * 三个配置文件 [PREF_FILES] 里除 [keepPrefKey] 排除项外的所有键（新版本加的键默认也备份），
+ * 加上 [ROOTS] 中的声纹录入文件。
  *
  * 恢复时：manifest 里不认识的字段、不认识的 prefs 文件 / zip 条目一律忽略；条目路径做穿越检查（[safeEntry]）。
  */
@@ -33,13 +35,12 @@ object BackupCodec {
     /** 备份的 SharedPreferences 文件：micmask = 主配置（Prefs.main），live = 实时变声，ui = 外观 / 语言 / 折叠状态 */
     val PREF_FILES = listOf("micmask", "live", "ui")
 
-    /** 备份的用户内容目录（zip 里 files/<根>/…）：sounds = 音效 / 语音包，voiceprint = 声纹录入，tts_library = TTS 常用语音收藏 */
-    val ROOTS = listOf("sounds", "voiceprint", "tts_library")
+    /** 声纹录入数据。 */
+    val ROOTS = listOf("voiceprint")
 
     /** 不备份的键（全部 prefs 文件通用），每个都是运行态 / 设备标识 / 缓存 / 迁移标记，理由见 [EXCLUDED_KEY_REASONS] */
     val EXCLUDED_KEY_REASONS: Map<String, String> = linkedMapOf(
         "_migrated" to "旧配置 atri_vc → micmask 的迁移标记，目标机自己维护",
-        "routeMigrated" to "路由硬迁移标记，目标机自己维护",
         "cal_epoch" to "测速口径迁移标记，目标机自己维护",
         "consent_v" to "隐私 / 统计同意弹窗的版本，应在每次安装上由本人重新确认",
         "show_slots" to "公告位运行态",
@@ -48,16 +49,9 @@ object BackupCodec {
         "sponsors_json" to "赞助墙联网缓存",
         "gh_stars" to "GitHub 星数联网缓存",
         "upd_mirror_cache" to "更新镜像测速 / 列表缓存",
-        "sfx_builtin_done" to "内置音效安装进度（内置音效本身不进包，目标机自己装）",
-        "sfx_builtin_ver" to "内置音效版本（同上）",
-        "self_ok" to "注入服务自检结果，设备 / 安装相关",
+        "self_ok" to "注入服务自检结果，设备相关",
         "shell_noroute" to "本机判定的「shell 无音频路由权限」记忆，设备相关",
         "shizuku_compat" to "本机判定的第三方 Shizuku 兼容版记忆，设备相关",
-        "link_dev_id" to "传音设备 ID（设备标识），两台设备同 ID 会互相冲突",
-        "ts_ok" to "Tailscale 插件就绪标记（插件不进包）",
-        "ts_on" to "Tailscale 运行开关（插件不进包，开着但插件缺失会被代码自动关掉）",
-        "float_x" to "旧悬浮播放按钮的屏幕像素坐标，换机 / 换分辨率可能出屏",
-        "float_y" to "同上",
         "lf_x" to "实时悬浮窗的屏幕像素坐标，换机可能出屏（贴边方向 lf_right 照常备份）",
         "lf_y" to "同上",
     )
@@ -71,15 +65,12 @@ object BackupCodec {
     /** 该 prefs 文件的该键是否进备份 / 是否允许从备份写回 */
     fun keepPrefKey(file: String, key: String): Boolean {
         if (file !in PREF_FILES) return false
-        if (key.isEmpty() || key in EXCLUDED_KEY_REASONS) return false
+        if (key.isEmpty() || key in EXCLUDED_KEY_REASONS || LegacyFeatureData.obsoletePreference(file, key)) return false
         return EXCLUDED_PREFIX_REASONS.keys.none { key.startsWith(it) }
     }
 
     /** 模型 / 权重类扩展名：即使误放进用户目录也不进包（voiceprint.bin 是声纹数据，不按 .bin 排除） */
     val MODEL_EXT = setOf("onnx", "pth", "pt", "ckpt", "index", "alk", "safetensors", "tflite", "mnn", "so", "data", "qnn", "dlc")
-
-    /** App 自带的 9 个预设音效（SoundBoard.ORDER，sounds/效果包/<名>.pcm）：目标机启动时自己装，不进包、恢复时也不删 */
-    val BUILTIN_SFX = setOf("大笑", "鼓掌", "欢呼", "唏嘘", "哇哦", "叮", "失败", "冷笑话", "乌鸦")
 
     /** 某根目录下相对路径 [rel]（用 / 分隔）的文件是否属于用户内容 */
     fun keepFile(root: String, rel: String): Boolean {
@@ -88,8 +79,6 @@ object BackupCodec {
         val ext = name.substringAfterLast('.', "").lowercase()
         if (ext in MODEL_EXT) return false
         if (name.endsWith(".tmp") || name.endsWith(".part")) return false
-        if (root == "sounds" && rel.substringBefore('/') == "效果包" && rel.count { it == '/' } == 1 &&
-            ext == "pcm" && name.removeSuffix(".pcm") in BUILTIN_SFX) return false
         return true
     }
 
@@ -197,10 +186,9 @@ object BackupCodec {
         val main = prefs["micmask"].orEmpty()
         val live = prefs["live"].orEmpty()
         fun arrLen(s: Any?): Int = (s as? String)?.let { runCatching { (MiniJson.parse(it) as? List<*>)?.size }.getOrNull() } ?: 0
-        val presets = main.filterKeys { it.startsWith("user_presets_") }.values.sumOf { arrLen(it) }
         val repos = (main["repos"]?.let { arrLen(it) }) ?: 0
         val aliases = (main.keys + live.keys).count { it.startsWith("alias_") }
-        return linkedMapOf("userPresets" to presets, "repos" to repos, "voiceAliases" to aliases)
+        return mapOf("repos" to repos, "voiceAliases" to aliases)
     }
 
     // ---------------------------------------------------------------- 解包
@@ -301,7 +289,8 @@ object BackupCodec {
         val o = linkedMapOf<String, Any>()
         for ((k0, e0) in root) {
             val k = k0 as? String ?: continue
-            if (!keepPrefKey(file, k)) continue
+            val isOldTarget = file == "micmask" && k == LegacyFeatureData.OLD_TARGETS
+            if (!isOldTarget && !keepPrefKey(file, k)) continue
             val e = e0 as? Map<*, *> ?: continue
             val v = e["v"]
             val value: Any? = when (e["t"]) {
@@ -314,6 +303,10 @@ object BackupCodec {
                 else -> null
             }
             if (value != null) o[k] = value
+        }
+        if (file == "micmask") {
+            LegacyFeatureData.targetsToMigrate(o)?.let { o[LegacyFeatureData.LIVE_TARGETS] = it }
+            o.remove(LegacyFeatureData.OLD_TARGETS)
         }
         return o
     }
@@ -343,7 +336,9 @@ object BackupCodec {
             val m = v as? Map<*, *> ?: return@mapNotNull null
             r to RootInfo((m["files"] as? Number)?.toInt() ?: 0, (m["bytes"] as? Number)?.toLong() ?: 0L)
         }.toMap()
-        val counts = (o["counts"] as? Map<*, *>).orEmpty().mapNotNull { (k, v) -> (k as? String)?.let { kk -> (v as? Number)?.let { kk to it.toInt() } } }.toMap()
+        val counts = (o["counts"] as? Map<*, *>).orEmpty().mapNotNull { (k, v) ->
+            if (k == "repos" || k == "voiceAliases") (v as? Number)?.let { k as String to it.toInt() } else null
+        }.toMap()
         return Manifest(fv, o["appVersionName"] as? String ?: "?", num("appVersionCode"), num("createdAtMs"), o["createdAt"] as? String ?: "", prefs, roots, counts)
     }
 }

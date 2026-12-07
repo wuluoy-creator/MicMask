@@ -182,8 +182,11 @@ class RvcPipeline(
 
     private fun runHubert(x: FloatArray): Array<FloatArray> {
         val inName = pickName(hubert, "source", 0)
+        val channels = (netG.inputInfo[nPhone]?.info as? TensorInfo)?.shape?.lastOrNull()
+        val head = if (channels == 256L) "feat9" else "feat"
+        val outName = head.takeIf(hubert.outputNames::contains) ?: hubert.outputNames.first()
         OnnxTensor.createTensor(env, FloatBuffer.wrap(x), longArrayOf(1, x.size.toLong())).use { tin ->
-            hubert.run(mapOf(inName to tin)).use { res ->
+            hubert.run(mapOf(inName to tin), setOf(outName)).use { res ->
                 val outT = res.get(0) as OnnxTensor
                 val info = outT.info as TensorInfo
                 val t = info.shape[1].toInt()

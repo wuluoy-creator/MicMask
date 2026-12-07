@@ -65,10 +65,7 @@
   "featureList": [
    "AI 实时变声（RVC 流式推理）",
    "Shizuku 注入系统麦克风，QQ、微信、游戏直接可用",
-   "普通变声与声线预设",
-   "虚拟声卡与音效包送麦",
-   "文件变声",
-   "文字转语音"
+   "文件变声"
   ],
   "inLanguage": [
    "zh-CN",
@@ -245,7 +242,6 @@ html[lang="en"] .manual-note { display: flex; flex-wrap: wrap; align-items: cent
 .manual-note p b { color: var(--text); }
 .manual-note .btn { min-height: 40px; padding: 8px 18px; font-size: 14px; }
 html[lang="en"] .bars div { grid-template-columns: 5.4em 1fr 3.6em; }
-html[lang="en"] .presets span { white-space: normal; line-height: 1.3; display: grid; place-items: center; }
 html[lang="en"] .ui-tg span { white-space: nowrap; }
 .prog-cap { gap: 12px; }
 .prog-cap span:last-child { white-space: nowrap; }
@@ -439,17 +435,7 @@ h2 { font-size: clamp(30px, 4vw, 44px); line-height: 1.2; letter-spacing: -.015e
 .apps em { font-style: normal; font-size: 11.5px; padding: 2px 9px; border-radius: 999px; background: var(--fill); color: var(--text-3); white-space: nowrap; }
 .apps .on em { background: var(--success-light); color: var(--success); font-weight: 600; }
 
-.presets { margin-top: 20px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-.presets span { background: var(--fill-faint); border-radius: 12px; padding: 8px 4px; text-align: center; font-size: 12.5px; color: var(--text-2); white-space: nowrap; }
-.presets span.on { background: var(--ink); color: var(--on-ink); font-weight: 600; }
 
-/* screenshots */
-.shots { display: flex; gap: 16px; overflow-x: auto; scroll-snap-type: x mandatory; scroll-padding-inline: 24px; padding: 4px 24px 18px; margin: 0 -24px;
-  scrollbar-width: thin; -webkit-overflow-scrolling: touch; }
-.shots:focus-visible { outline: 2px solid var(--agent); outline-offset: 2px; }
-.shot { flex: none; width: 248px; background: var(--surface); border-radius: var(--radius); padding: 10px; scroll-snap-align: start; }
-.shot img { width: 100%; height: auto; border-radius: 20px; background: var(--fill); }
-@media (max-width: 520px) { .shot { width: 70vw; } }
 
 /* privacy */
 .privacy { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
@@ -625,7 +611,6 @@ footer .brand .mark svg { width: 13px; height: 13px; }
 @media (max-width: 520px) {
   section { padding: 64px 0; }
   .wrap { padding: 0 20px; }
-  .shots { padding: 4px 20px 18px; margin: 0 -20px; scroll-padding-inline: 20px; }
   .lead { font-size: 17.5px; }
   .cta .btn { flex: 1 1 auto; }
 }
@@ -809,7 +794,7 @@ html[data-platform="win"] .not-win { display: none !important; }
   <div class="wrap">
     <p class="kicker" data-i18n="dk.k">电脑版</p>
     <h2 data-i18n="dk.h">MicMask 电脑版（Windows）</h2>
-    <p class="sub" data-i18n="dk.sub">和手机上的 MicMask 互传声音：手机当电脑麦克风（配合 VB-CABLE），或把电脑的声音——麦克风、RVC / w-okada 变声后的输出——发到手机，再注入 QQ / 微信 / 游戏。同一 Wi-Fi、USB、热点、异地组网都能连，全程加密。</p>
+    <p class="sub" data-i18n="dk.sub">下载 Windows 版，查看安装要求和使用说明。</p>
     <div class="desk-grid">
       <div class="desk-card" id="desk-dl" aria-live="polite">
         <div class="desk-ver"><b id="desk-ver" data-i18n="dk.loading">正在读取最新版本…</b><i id="desk-pre" hidden data-i18n="dk.pre">测试版</i><span id="desk-date"></span></div>
@@ -833,11 +818,10 @@ html[data-platform="win"] .not-win { display: none !important; }
         <ul>
           <li data-i18n="dk.req1">Windows 10 / 11 64 位（x64）</li>
           <li data-i18n="dk.req2">「按应用抓声音」（直接抓 RVC 等程序的输出）需要 Windows 10 2004（19041）或更新</li>
-          <li data-i18n="dk.req3">手机端：MicMask 2.1 测试版及以上（「传音」页）</li>
           <li data-i18n="dk.req4">安装包暂未代码签名：首次运行如出现 SmartScreen「未知发布者」，点「更多信息」→「仍要运行」</li>
         </ul>
         <h3 data-i18n="dk.vbH">VB-CABLE（虚拟麦克风）</h3>
-        <p data-i18n="dk.vb">要把手机的声音当成电脑麦克风，需要 VB-CABLE：MicMask 把声音播放到「CABLE Input」，聊天 / 游戏里把麦克风选成「CABLE Output」。安装包里原样附带 VB-Audio 官方驱动包，在电脑版「传音」页点「一键安装」即可（需要管理员权限，装完重启电脑）。VB-CABLE 是 VB-Audio Software 的捐赠软件，欢迎到 <a href="https://vb-cable.com" target="_blank" rel="noopener">vb-cable.com</a> 支持作者。</p>
+        <p data-i18n="dk.vb">Windows 可通过 VB-CABLE 接收 MicMask 的音频。MicMask 把声音播放到「CABLE Input」，聊天 / 游戏里把麦克风选成「CABLE Output」。安装包里原样附带 VB-Audio 官方驱动包，在 Windows 版可一键安装（需要管理员权限，装完重启电脑）。VB-CABLE 是 VB-Audio Software 的捐赠软件，欢迎到 <a href="https://vb-cable.com" target="_blank" rel="noopener">vb-cable.com</a> 支持作者。</p>
         <p><a href="/desktop/manual" data-i18n="dk.manual">电脑版使用说明 →</a></p>
       </div>
     </div>
@@ -874,7 +858,7 @@ html[data-platform="win"] .not-win { display: none !important; }
   <div class="wrap">
     <p class="kicker" data-i18n="ft.k">能力</p>
     <h2 data-i18n="ft.h">不 Root、不装虚拟机，声音只在你的手机里变</h2>
-    <p class="sub" data-i18n="ft.sub">从 AI 音色到普通变声、虚拟声卡、文件变声，一个应用全包。</p>
+    <p class="sub" data-i18n="ft.sub">实时 AI 变声与文件变声都在手机上处理。</p>
 
     <div class="grid">
       <div class="card wide">
@@ -936,34 +920,16 @@ html[data-platform="win"] .not-win { display: none !important; }
       </div>
 
       <div class="card">
-        <h3 data-i18n="ft.basic.t">普通变声与虚拟声卡</h3>
-        <p data-i18n="ft.basic.p">不用 AI 模型的低延迟升降调预设，中端机也轻松；虚拟声卡适合唱歌、直播。</p>
-        <div class="presets" aria-hidden="true">
-          <span data-i18n="ft.basic.p1">原声</span><span class="on" data-i18n="ft.basic.p2">男变女</span><span data-i18n="ft.basic.p3">萝莉</span>
-          <span data-i18n="ft.basic.p4">御姐</span><span data-i18n="ft.basic.p5">大叔</span><span data-i18n="ft.basic.p6">机器人</span>
-        </div>
-      </div>
-      <div class="card">
         <div class="ico"><svg viewBox="0 0 24 24"><circle cx="17" cy="7" r="3.5"/><rect x="3" y="11" width="12" height="10" rx="3"/></svg></div>
         <h3 data-i18n="ft.float.t">悬浮窗</h3>
-        <p data-i18n="ft.float.p">游戏里不用切回来：单击悬浮球切换模式、选预设、看性能，开关耳返和降噪。</p>
+        <p data-i18n="ft.float.p">游戏里不用切回来：单击悬浮球开始或停止变声、选择音色、查看性能，开关耳返和降噪。</p>
       </div>
       <div class="card">
         <div class="ico"><svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>
-        <h3 data-i18n="ft.file.t">文件变声 · TTS · 音效包</h3>
-        <p data-i18n="ft.file.p">整段音频高质量转换，中文文字转语音，内置和自制音效包，一点就送进麦克风。</p>
+        <h3 data-i18n="ft.file.t">文件变声</h3>
+        <p data-i18n="ft.file.p">导入或录制音频，转换后可以试听、导出和分享。</p>
       </div>
     </div>
-  </div>
-</section>
-
-<!-- ============ screenshots ============ -->
-<section id="shots" class="pt0" hidden>
-  <div class="wrap">
-    <p class="kicker" data-i18n="sh.k">实机截图</p>
-    <h2 data-i18n="sh.h">看看它在手机上的样子</h2>
-    <p class="sub"><span data-i18n="sh.sub">左右滑动查看更多。</span><span class="en-only note">Screenshots show the Chinese UI; the app also supports English.</span></p>
-    <div class="shots" id="shot-row" tabindex="0" aria-label="MicMask 实机截图" data-i18n-attr="aria-label:sh.aria"></div>
   </div>
 </section>
 
@@ -987,7 +953,7 @@ html[data-platform="win"] .not-win { display: none !important; }
   <div class="wrap">
     <p class="kicker" data-i18n="mn.k">使用手册</p>
     <h2 data-i18n="mn.h">详细说明都在这里</h2>
-    <p class="sub" data-i18n="mn.sub">三步上手、运行模式、AI 实时变声、导入音色、传音和常见问题排查，都在使用手册页面，与 App 内「使用教程」是同一份。</p>
+    <p class="sub" data-i18n="mn.sub">三步上手、运行模式、AI 实时变声、导入音色、文件变声和常见问题排查，都在使用手册页面，与 App 内「使用教程」是同一份。</p>
     <div class="cta"><a class="btn" href="/manual/" data-i18n="mn.btn">打开使用手册</a></div>
   </div>
 </section>
@@ -1111,14 +1077,14 @@ html[data-platform="win"] .not-win { display: none !important; }
     "nav.download": "Download",
     "nav.dlWin": "Download for Windows",
     "nav.desktop": "Windows",
-    "win.lead": "You’re on Windows: MicMask for Windows streams audio to and from the MicMask phone app — use your phone as the PC’s microphone, or send your PC’s changed voice to the phone. Download it right below.",
+    "win.lead": "Download MicMask for Windows. See its system requirements and installation instructions below.",
     "cta.win": "Download for Windows",
     "cta.apkPhone": "Android APK",
     "hero.noteWin": "Windows 10 / 11 64-bit · works with the MicMask phone app · pre-release",
     "plat.toPhone": "Show the phone version",
     "dk.k": "Windows",
     "dk.h": "MicMask for Windows",
-    "dk.sub": "Streams audio to and from MicMask on your phone: use the phone as your PC’s microphone (with VB-CABLE), or send your PC’s audio — your microphone, or the output of RVC / w-okada voice changers — to the phone, which injects it into QQ, WeChat or games. Works over the same Wi-Fi, USB, hotspot or a mesh VPN, always encrypted.",
+    "dk.sub": "Download the Windows app and find installation instructions.",
     "dk.loading": "Loading the latest version…",
     "dk.pre": "Pre-release",
     "dk.msi": "Download MSI (recommended)",
@@ -1129,10 +1095,9 @@ html[data-platform="win"] .not-win { display: none !important; }
     "dk.reqH": "System requirements",
     "dk.req1": "Windows 10 / 11, 64-bit (x64)",
     "dk.req2": "Per-app capture (grabbing the output of RVC and similar apps directly) needs Windows 10 2004 (build 19041) or later",
-    "dk.req3": "On the phone: MicMask 2.1 pre-release or later (Stream page)",
     "dk.req4": "The installer isn’t code-signed yet: if SmartScreen shows “Unknown publisher” on first run, click “More info” → “Run anyway”",
     "dk.vbH": "VB-CABLE (virtual microphone)",
-    "dk.vb": "To use your phone’s audio as the PC’s microphone you need VB-CABLE: MicMask plays audio into “CABLE Input”, and in your chat app or game you pick “CABLE Output” as the microphone. The installer includes VB-Audio’s official, unmodified driver pack — click “Install” on the Stream page of MicMask for Windows (needs administrator rights; restart afterwards). VB-CABLE is donationware by VB-Audio Software; please support the author at <a href=\"https://vb-cable.com\" target=\"_blank\" rel=\"noopener\">vb-cable.com</a>.",
+    "dk.vb": "On Windows, MicMask can play audio into VB-CABLE’s “CABLE Input”, and in your chat app or game you pick “CABLE Output” as the microphone. The installer includes VB-Audio’s official, unmodified driver pack — click “Install” on the Stream page of MicMask for Windows (needs administrator rights; restart afterwards). VB-CABLE is donationware by VB-Audio Software; please support the author at <a href=\"https://vb-cable.com\" target=\"_blank\" rel=\"noopener\">vb-cable.com</a>.",
     "dk.manual": "MicMask for Windows manual →",
     "dk.teaser": "Open this page on a Windows PC and the Windows download shows up first.",
     "dk.isWin": "Showing the Windows version for your system.",
@@ -1180,7 +1145,7 @@ html[data-platform="win"] .not-win { display: none !important; }
     "how.s3p": "Tap Start Voice Changing, then open QQ, WeChat or your game and unmute as usual. Your apps stay exactly as they are — nothing to install in a virtual machine.",
     "ft.k": "Features",
     "ft.h": "No root, no virtual machine — your voice changes on your phone and nowhere else",
-    "ft.sub": "AI voices, basic voice effects, a virtual sound card and file conversion, all in one app.",
+    "ft.sub": "Run live AI voice conversion and convert audio files directly on your phone.",
     "ft.root.t": "No root needed",
     "ft.root.p": "Shizuku lets MicMask run with shell privileges and inject the changed voice straight into the system microphone. No bootloader unlock, no flashing.",
     "ft.root.c1": "Your mic",
@@ -1210,22 +1175,10 @@ html[data-platform="win"] .not-win { display: none !important; }
     "ft.scope.off": "Not recording",
     "ft.scope.gi": "G",
     "ft.scope.g": "Games",
-    "ft.basic.t": "Basic Voice &amp; Virtual Sound Card",
-    "ft.basic.p": "Low-latency pitch presets with no AI model, easy on mid-range phones. The virtual sound card is made for singing and streaming.",
-    "ft.basic.p1": "Original",
-    "ft.basic.p2": "Male→Female",
-    "ft.basic.p3": "Loli",
-    "ft.basic.p4": "Mature female",
-    "ft.basic.p5": "Uncle",
-    "ft.basic.p6": "Robot",
     "ft.float.t": "Floating window",
-    "ft.float.p": "No need to leave your game: tap the floating ball to switch modes, pick presets, check performance, and toggle monitoring and noise reduction.",
-    "ft.file.t": "File conversion · TTS · Sound packs",
-    "ft.file.p": "Convert whole audio clips in high quality, turn Chinese text into speech, and play built-in or custom sound packs into the mic with one tap.",
-    "sh.k": "Screenshots",
-    "sh.h": "See it on a real phone",
-    "sh.sub": "Swipe to see more.",
-    "sh.aria": "MicMask screenshots",
+    "ft.float.p": "No need to leave your game: tap the floating ball to start or stop AI voice changing, choose a voice, check performance and toggle monitoring or noise reduction.",
+    "ft.file.t": "File conversion",
+    "ft.file.p": "Import or record audio, then preview, export or share the converted file.",
     "pv.k": "Privacy",
     "pv.h": "Where your voice goes, spelled out",
     "pv.sub": "MicMask has no voice-changing server. For the full details, see About → Other → Privacy notice in the app. This website only keeps anonymous visit counts (page opens and download-button clicks): no cookies, no personal data, and nothing is counted when your browser sends Do Not Track (DNT).",
@@ -1239,7 +1192,7 @@ html[data-platform="win"] .not-win { display: none !important; }
     "pv.4p": "Logs are never uploaded automatically. When you need help, export them from the app and decide who gets them.",
     "mn.k": "User manual",
     "mn.h": "Everything in detail",
-    "mn.sub": "Getting started, run modes, live AI voice changing, importing voices, Link and troubleshooting are all on the manual page — the same guide as the in-app tutorial (in Chinese).",
+    "mn.sub": "Getting started, run modes, live AI voice changing, importing voices, file conversion and troubleshooting are all on the manual page — the same guide as the in-app tutorial (in Chinese).",
     "mn.btn": "Open the manual",
     "rl.k": "Changelog",
     "rl.h": "What’s new",
@@ -1279,14 +1232,14 @@ html[data-platform="win"] .not-win { display: none !important; }
   // 动态文案（JS 生成的部分），两种语言都在这里
   var DYN = {
     zh: { manualFail: '手册加载失败。可以前往 <a class="link" href="{0}" target="_blank" rel="noopener">GitHub 查看使用手册</a>。',
-          toc: "目录", tocAria: "手册目录", more: "展开全文", less: "收起", shotAlt: "MicMask 截图 {0}",
+          toc: "目录", tocAria: "手册目录", more: "展开全文", less: "收起",
           noSpon: "还没有赞助者。", first: "成为第一位赞助者", sponFail: "赞助名单暂时无法加载，请稍后再试。",
           anon: "匿名赞助者", expired: "已过期", langAria: "语言 / Language",
           relFail: "更新日志暂时无法加载，可以到 GitHub 查看。", pre: "测试版", chStable: "正式版", chPre: "测试版", spSum: "{0} 位赞助者 · 累计 {1}，谢谢你们！", spAll: "全部赞助者（当前 {0} 位 · 历史 {1} 位）", noCur: "暂时没有在期的赞助", commits: "提交 {0} 次", ctTag: "贡献者", ctSum: "{0} 位贡献者，谢谢你们！",
           dlProbe: "正在测速，挑最快的下载线路…", dlGo: "开始下载 {0}", dlFail: "直链暂时连不上，已打开 GitHub 发布页。",
           dkFail: "暂时读不到电脑版版本信息，点按钮会打开 GitHub 发布页（标签 win-v 开头）。", dkNone: "电脑版还没有发布。", dkNoSha: "这一版没有提供校验值。" },
     en: { manualFail: 'Couldn’t load the manual. You can <a class="link" href="{0}" target="_blank" rel="noopener">read it on GitHub</a> instead.',
-          toc: "Contents", tocAria: "Manual contents", more: "Show full manual", less: "Show less", shotAlt: "MicMask screenshot {0}",
+          toc: "Contents", tocAria: "Manual contents", more: "Show full manual", less: "Show less",
           noSpon: "No sponsors yet.", first: "Be the first sponsor", sponFail: "Couldn’t load the sponsor list. Please try again later.",
           anon: "Anonymous sponsor", expired: "Expired", langAria: "Language / 语言",
           relFail: "Couldn’t load the changelog. You can read it on GitHub.", pre: "Pre-release", chStable: "stable", chPre: "pre-release", spSum: "{0} sponsors · {1} in total. Thank you!", spAll: "All sponsors ({0} current · {1} past)", noCur: "No active sponsorships right now", commits: "{0} commits", ctTag: "Contributor", ctSum: "{0} contributors, thank you!",
@@ -1605,38 +1558,6 @@ html[data-platform="win"] .not-win { display: none !important; }
             .then(function (md) { if (!md.trim()) throw new Error("empty"); renderManual(md); })
             .catch(manualFailed);
         }
-
-        // 截图：按 01–06 顺序，只加载仓库中存在的文件
-        var SHOT_BASE = "screenshots/";
-        function loadShots(names) {
-          var row = document.getElementById("shot-row");
-          var sec = document.getElementById("shots");
-          names.forEach(function (n, k) {
-            var img = document.createElement("img");
-            img.alt = T("shotAlt", k + 1);
-            window.MMI18N.onChange(function () { img.alt = T("shotAlt", k + 1); });
-            img.decoding = "async";
-            var card = document.createElement("div");
-            card.className = "shot";
-            img.width = 1080;
-            img.height = 2340;
-            img.onload = function () { sec.hidden = false; };
-            img.onerror = function () { card.remove(); if (!row.children.length) sec.hidden = true; };
-            img.src = SHOT_BASE + n;
-            card.appendChild(img);
-            row.appendChild(card);
-          });
-        }
-
-        // 文件树 API 只作优化：成功时跳过不存在的文件；失败、限流或结果不完整时直接尝试 raw 地址
-        var ALL_SHOTS = ["01.png", "02.png", "03.png", "04.png", "05.png", "06.png"];
-        var started = false;
-        function loadDirect() {
-          if (started) return;
-          started = true;
-          loadShots(ALL_SHOTS);
-        }
-        loadDirect();
 
         // 赞赏墙
         var list = document.getElementById("sponsor-list");

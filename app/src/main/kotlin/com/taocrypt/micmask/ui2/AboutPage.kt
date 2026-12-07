@@ -1,6 +1,5 @@
 package com.taocrypt.micmask.ui2
 
-import androidx.compose.ui.graphics.luminance
 import com.taocrypt.micmask.tr
 import com.taocrypt.micmask.QqLinks
 
@@ -10,17 +9,12 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.width
-import androidx.compose.ui.res.painterResource
-import top.yukonga.miuix.kmp.basic.Icon
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -40,7 +34,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,17 +50,11 @@ import com.taocrypt.micmask.MainViewModel
 import com.taocrypt.micmask.update.Updater
 import androidx.compose.runtime.collectAsState
 import top.yukonga.miuix.kmp.preference.SwitchPreference
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import java.net.HttpURLConnection
-import java.net.URL
 
 /** 关于页的所有外链集中在这里，改地址只动这一处。 */
 object AboutLinks {
@@ -102,13 +89,12 @@ object AboutLinks {
         "https://cdn.jsdelivr.net/gh/Taocrypt/MicMask@main/sponsors/sponsors.json",
     )
 
-    /** 参考项目（关于页摘要、参考项目页共用；README 致谢同顺序）：mobile-rvc 在 RVC-Android 之前，FCPE 在 GPT-SoVITS 之后、Alkove 紧随 FCPE */
+    /** 参考项目（关于页摘要、参考项目页共用；README 致谢同顺序）：mobile-rvc 在 RVC-Android 之前、Alkove 紧随 FCPE */
     val REFS get() = listOf(
         Triple("atri-vc", tr("本项目的起点，实时 RVC 安卓实现"), "https://github.com/spider996/atri-vc"),
         Triple("mobile-rvc", tr("手机端实时变声参考（状态行、分享导入、文件变声分段等思路）；原生 NEON fp16 声码器内核移植自此项目（MIT）"), "https://github.com/nasuiyile/mobile-rvc"),
         Triple("RVC-Android", tr("安卓端 RVC 推理方案参考（性能优化思路）"), "https://github.com/ouor/RVC-Android"),
         Triple("RVC WebUI", tr("Retrieval-based Voice Conversion 音色转换"), "https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI"),
-        Triple("GPT-SoVITS", tr("文本转语音与语气参考"), "https://github.com/RVC-Boss/GPT-SoVITS"),
         Triple("FCPE", tr("可选的快速音高提取模型（MIT），由 MicMask 转成 ONNX 并量化，按需下载"), "https://github.com/CNChTu/FCPE"),
         Triple("Alkove", tr("可选的声纹聚焦（端侧目标人声提取，Apache-2.0），原生库随 APK，模型按需下载"), "https://github.com/alkove-ai/alkove"),
         Triple("ONNX Runtime", tr("端侧推理引擎"), "https://github.com/microsoft/onnxruntime"),
@@ -170,9 +156,15 @@ internal fun openQqChannel(ctx: Context) {
 }
 
 @Composable
-fun AboutPage(vm: MainViewModel, openLogs: () -> Unit, openMirrors: () -> Unit = {}, openDisclaimer: () -> Unit = {}, openRefs: () -> Unit = {}, openPrivacy: () -> Unit = {}, openFeedback: () -> Unit = {}) {
+fun AboutPage(
+    vm: MainViewModel,
+    openMirrors: () -> Unit,
+    openDisclaimer: () -> Unit,
+    openRefs: () -> Unit,
+    openPrivacy: () -> Unit,
+    openFeedback: () -> Unit,
+) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     val upd by Updater.state.collectAsState()
     var auto by remember { mutableStateOf(Updater.autoCheck(ctx)) }
     val icon = remember {
@@ -181,38 +173,16 @@ fun AboutPage(vm: MainViewModel, openLogs: () -> Unit, openMirrors: () -> Unit =
     LaunchedEffect(Unit) { if (upd is Updater.State.Idle || upd is Updater.State.Fail) Updater.check(ctx, silent = true) }
     val summary = MiuixTheme.colorScheme.onSurfaceVariantSummary
     val pad = PaddingValues(horizontal = 12.dp)
-    var stars by remember { mutableStateOf(com.taocrypt.micmask.Prefs.main(ctx).getInt("gh_stars", -1).takeIf { it >= 0 }) }
-    LaunchedEffect(Unit) { fetchStars()?.let { stars = it; com.taocrypt.micmask.Prefs.main(ctx).edit().putInt("gh_stars", it).apply() } }
-    var boom by remember { mutableStateOf(0) }   // 彩蛋：点图标放烟花
-    if (boom > 0) Fireworks(boom) { boom = 0 }
-
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding()) {
         // ---- 头部 ----
         Column(Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            if (icon != null) Image(icon, null, Modifier.size(88.dp).clip(RoundedCornerShape(22.dp))
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { boom++ })
+            if (icon != null) Image(icon, null, Modifier.size(72.dp).clip(RoundedCornerShape(18.dp)))
             Spacer(Modifier.height(12.dp))
             Text("MicMask", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            Text(tr("安卓实时变声 · 直通游戏与通话麦克风"), fontSize = 13.sp, color = summary, textAlign = TextAlign.Center)
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // 三个胶囊同款：图标 + 文字；底色跟随莫奈取色，压成低饱和的浅色/深色调
-                val cs = MiuixTheme.colorScheme
-                val dark = cs.background.luminance() < 0.5f
-                val logo = androidx.compose.ui.graphics.lerp(androidx.compose.ui.graphics.Color(0xFF8E6CE0), cs.primary, 0.35f)
-                val gray = androidx.compose.ui.graphics.lerp(cs.onSurface, cs.primary, 0.2f)
-                fun tone(c: androidx.compose.ui.graphics.Color) =
-                    androidx.compose.ui.graphics.lerp(cs.surface, c, if (dark) 0.22f else 0.14f) to
-                        androidx.compose.ui.graphics.lerp(c, if (dark) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color.Black, if (dark) 0.25f else 0.15f)
-                val (vb, vf) = tone(cs.primary); val (gb, gf) = tone(gray); val (wb, wf) = tone(logo)
-                Pill(com.taocrypt.micmask.R.drawable.ic_tag, "v${BuildConfig.VERSION_NAME}", vb, vf) { openUrl(ctx, AboutLinks.RELEASE_TAG) }
-                Pill(com.taocrypt.micmask.R.drawable.ic_github, stars?.let { "★ $it" } ?: "GitHub", gb, gf) { openUrl(ctx, AboutLinks.HOME) }
-                Pill(com.taocrypt.micmask.R.drawable.ic_globe, "Website", wb, wf) { openUrl(ctx, AboutLinks.SITE) }
-            }
+            Text("v${BuildConfig.VERSION_NAME}", fontSize = 13.sp, color = summary)
         }
 
-        // ---- 版本信息（更新 + 设备信息，设备信息默认折叠） ----
-        SmallTitle(tr("版本信息"))
+        SmallTitle(tr("更新"))
         Card(Modifier.fillMaxWidth().padding(pad)) {
             val (t, s) = when (val u = upd) {
                 Updater.State.Idle -> tr("检查更新") to tr("点此检查")
@@ -236,16 +206,7 @@ fun AboutPage(vm: MainViewModel, openLogs: () -> Unit, openMirrors: () -> Unit =
             SwitchPreference(checked = auto, onCheckedChange = { auto = it; Updater.setAutoCheck(ctx, it) }, title = tr("启动时检查"),
                 summary = tr("关闭后仍会检查强制更新"))
             ArrowPreference(title = tr("下载镜像"), summary = tr("GitHub 不通时自动测速选择镜像"), onClick = openMirrors)
-            val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "-"
-            Collapsible("Android ${Build.VERSION.RELEASE} · ${Build.MANUFACTURER} ${Build.MODEL} · $abi") {
-                InfoRow(tr("系统"), "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-                InfoRow(tr("设备"), "${Build.MANUFACTURER} ${Build.MODEL}")
-                InfoRow(tr("架构"), abi)
-                InfoRow(tr("版本"), "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-                InfoRow(tr("构建"), (if (Regex("alpha|beta|rc", RegexOption.IGNORE_CASE).containsMatchIn(BuildConfig.VERSION_NAME)) tr("测试版") else tr("正式版")) +
-                    if (BuildConfig.DEBUG) " · debug" else "")
-                InfoRow(tr("包名"), ctx.packageName)
-            }
+            ArrowPreference(title = tr("版本说明"), onClick = { openUrl(ctx, AboutLinks.RELEASE_TAG) })
         }
 
         // ---- 反馈 ----
@@ -277,16 +238,35 @@ fun AboutPage(vm: MainViewModel, openLogs: () -> Unit, openMirrors: () -> Unit =
         }
         SponsorDialog(donateDlg) { donateDlg = false }
 
-        // ---- 其他：匿名统计、隐私说明、免责声明、参考项目 ----
-        SmallTitle(tr("其他"))
+        SmallTitle(tr("隐私与使用"))
         Card(Modifier.fillMaxWidth().padding(pad)) {
             val hub = com.taocrypt.micmask.BeaconHub
             if (hub.enabled) SwitchPreference(checked = hub.analytics, onCheckedChange = { hub.setAnalytics(it) }, title = tr("匿名统计"),
                 summary = if (hub.analytics) tr("已开：上报版本、机型、功能使用与崩溃信息，不含录音") else tr("已关：只上报基础统计（启动、公告与推荐的曝光点击）"))
             ArrowPreference(title = tr("隐私说明"), summary = if (hub.enabled) tr("收集什么、不收集什么") else tr("当前版本未启用统计"), onClick = openPrivacy)
             ArrowPreference(title = tr("免责声明"), summary = tr("版权归属、使用准则与隐私"), onClick = openDisclaimer)
+        }
+
+        SmallTitle(tr("项目与致谢"))
+        Card(Modifier.fillMaxWidth().padding(pad)) {
+            ArrowPreference(title = "GitHub", onClick = { openUrl(ctx, AboutLinks.HOME) })
+            ArrowPreference(title = tr("项目网站"), onClick = { openUrl(ctx, AboutLinks.SITE) })
             ArrowPreference(title = tr("参考项目"), summary = AboutLinks.REFS.joinToString(" · ") { it.first }, onClick = openRefs)
         }
+        SmallTitle(tr("设备信息"))
+        Card(Modifier.fillMaxWidth().padding(pad)) {
+            val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "-"
+            Collapsible("Android ${Build.VERSION.RELEASE} · ${Build.MANUFACTURER} ${Build.MODEL} · $abi") {
+                InfoRow(tr("系统"), "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+                InfoRow(tr("设备"), "${Build.MANUFACTURER} ${Build.MODEL}")
+                InfoRow(tr("架构"), abi)
+                InfoRow(tr("版本"), "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                InfoRow(tr("构建"), (if (Regex("alpha|beta|rc", RegexOption.IGNORE_CASE).containsMatchIn(BuildConfig.VERSION_NAME)) tr("测试版") else tr("正式版")) +
+                    if (BuildConfig.DEBUG) " · debug" else "")
+                InfoRow(tr("包名"), ctx.packageName)
+            }
+        }
+
         Text("© 2026 Taocrypt · Made with AI & ❤️",
             fontSize = 11.sp, color = summary, textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 20.dp))
@@ -314,27 +294,5 @@ internal fun Collapsible(summary: String, content: @Composable () -> Unit) {
             Text("⌄", fontSize = 18.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(start = 8.dp).rotate(rot))
         }
         AnimatedVisibility(open) { Column(Modifier.padding(bottom = 8.dp)) { content() } }
-    }
-}
-
-/** GitHub star 数（匿名 API，失败返回 null，界面用缓存） */
-private suspend fun fetchStars(): Int? = withContext(Dispatchers.IO) {
-    runCatching {
-        val c = (URL("https://api.github.com/repos/Taocrypt/MicMask").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6000; readTimeout = 6000
-            setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "MicMask/${BuildConfig.VERSION_NAME}")
-        }
-        if (c.responseCode != 200) null else JSONObject(c.inputStream.bufferedReader().readText()).optInt("stargazers_count", -1).takeIf { it >= 0 }
-    }.getOrNull()
-}
-
-@Composable
-private fun Pill(icon: Int, text: String, bg: androidx.compose.ui.graphics.Color, fg: androidx.compose.ui.graphics.Color, onClick: (() -> Unit)? = null) {
-    Row(Modifier.clip(RoundedCornerShape(50)).background(bg).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(horizontal = 10.dp, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Icon(painterResource(icon), null, Modifier.size(14.dp), tint = fg)
-        Spacer(Modifier.width(4.dp))
-        Text(text, fontSize = 12.sp, color = fg)
     }
 }

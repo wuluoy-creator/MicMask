@@ -6,8 +6,6 @@ import android.content.Intent
 import android.net.Uri
 import com.taocrypt.micmask.BuildConfig
 import com.taocrypt.micmask.L
-import com.taocrypt.micmask.SoundBoard
-import com.taocrypt.micmask.TtsLibrary
 import com.taocrypt.micmask.tr
 import java.io.File
 
@@ -25,9 +23,7 @@ object BackupManager {
 
     /** 用户内容根目录 → 本机目录 */
     fun rootDir(ctx: Context, root: String): File? = when (root) {
-        "sounds" -> SoundBoard.dir(ctx)
         "voiceprint" -> File(ctx.filesDir, "voiceprint")
-        "tts_library" -> TtsLibrary.dir(ctx)
         else -> null
     }
 
@@ -87,7 +83,7 @@ object BackupManager {
      * 覆盖写入（阻塞）：
      *  - prefs：备份里有的文件，先删本机该文件里所有「会备份的键」，再写备份里的键；排除的键（设备标识等）保留本机的。
      *    本机已有同名键但类型不同的跳过（防读取时 ClassCastException）。
-     *  - 目录：manifest 列出的根整体覆盖：删本机该根下的用户文件（预设音效等排除项保留），再拷暂存的文件。
+     *  - 目录：manifest 列出的根整体覆盖：删本机该根下的用户文件（排除项保留），再拷暂存的文件。
      */
     fun apply(ctx: Context, u: BackupCodec.Unpacked) {
         val t0 = System.currentTimeMillis()
@@ -123,7 +119,7 @@ object BackupManager {
                 d.parentFile?.mkdirs()
                 s.copyTo(d, overwrite = true); files++
             }
-            // 清掉删空的子目录（如某个音效分组）
+            // 清掉删空的子目录
             dst.walkBottomUp().filter { it != dst && it.isDirectory && it.list()?.isEmpty() == true }.forEach { it.delete() }
         }
         discard(ctx)
@@ -135,7 +131,7 @@ object BackupManager {
         is Boolean -> b is Boolean; is Set<*> -> b is Set<*>; else -> false
     }
 
-    /** 恢复后重启：结束本 App 其他进程（:ts 等），重开主界面并结束当前进程，让所有设置从磁盘重新读取 */
+    /** 恢复后重启：结束本 App 其他进程，重开主界面并结束当前进程，让所有设置从磁盘重新读取 */
     fun restart(ctx: Context) {
         L.i("备份与恢复：重启 App")
         val app = ctx.applicationContext

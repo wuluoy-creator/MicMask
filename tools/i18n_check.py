@@ -4,9 +4,7 @@
 用法：python3 tools/i18n_check.py [--dump keys.json]
 报告 en.json 缺失的键（必须为 0）、多余的键、占位符不一致的条目；有缺失或占位符不一致时退出码 1。
 
-除 tr("…") 字面量外，还收集运行时才传给 tr() 的「数据型」中文键：
-声线/场景预设名（VoicePreset / cardPresets）、效果旋钮名（FxCtl）、TTS 语气名（RefFeatureStore.LABELS）、
-通知渠道名（CH_NAME）以及 DYNAMIC 里手工列出的键。
+同时收集通知渠道名（CH_NAME）。
 """
 import json, os, re, sys
 
@@ -16,14 +14,7 @@ EN = os.path.join(ROOT, 'app/src/main/assets/i18n/en.json')
 
 LIT = r'"((?:[^"\\\n]|\\.)*)"'
 TR = re.compile(r'(?<![\w.])tr\(\s*' + LIT)
-DATA = [
-    re.compile(r'\bVoicePreset\(\s*' + LIT),
-    re.compile(r'\bFxCtl\(\s*' + LIT),
-    re.compile(r'^\s*' + LIT + r'\s+to\s+fx\(', re.M),               # cardPresets
-    re.compile(r'\bCH_NAME\s*=\s*' + LIT),
-]
-LABELS = re.compile(r'val LABELS\s*=\s*mapOf\((.*?)\n\s*\)', re.S)
-DYNAMIC = ['自定义']  # fxPreset 的特殊值，显示时 tr(st.fxPreset)
+DATA = [re.compile(r'\bCH_NAME\s*=\s*' + LIT)]
 HAN = re.compile(r'[\u4e00-\u9fff]')
 
 
@@ -57,11 +48,6 @@ def collect():
                     k = unescape(m.group(1))
                     if HAN.search(k):
                         keys.setdefault(k, rel)
-            for m in LABELS.finditer(src):
-                for v in re.findall(r'to\s+' + LIT, m.group(1)):
-                    keys.setdefault(unescape(v), rel)
-    for k in DYNAMIC:
-        keys.setdefault(k, '(dynamic)')
     return keys
 
 

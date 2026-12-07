@@ -60,7 +60,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.io.File
 
 /**
- * 设置 → 其他 → 使用教程。
+ * 设置 → 使用教程。
  * 内容来源优先级：filesDir 缓存（上次联网拿到的，且不早于本版本内置）→ assets/manual.md（构建时由 docs/manual.md 复制，见 app/build.gradle.kts copyManual）。
  * 打开页面时后台拉 GitHub main 分支最新手册（直连 → 镜像，复用 Updater），成功就替换显示并写缓存。
  */

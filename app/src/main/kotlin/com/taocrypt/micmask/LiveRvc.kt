@@ -2,6 +2,7 @@ package com.taocrypt.micmask
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.content.Context
@@ -12,6 +13,8 @@ import micmask.core.BenchmarkSpeech
 import micmask.core.CaptureWindow
 import micmask.core.CpuPolicy
 import micmask.core.Mel
+import micmask.core.PostFx
+import micmask.core.PostFxSettings
 import micmask.core.Resampler
 import micmask.core.Rmvpe
 import com.taocrypt.micmask.inject.MicInjector
@@ -23,6 +26,21 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sqrt
+
+data class LivePitch(val semitones: Float = 0f, val speechPitch: Rmvpe.SpeechPitch? = null) {
+    val modeId: Int get() = speechPitch?.id ?: 0
+
+    companion object {
+        val MALE_TO_FEMALE = LivePitch(12f, Rmvpe.SpeechPitch.FEMALE)
+        val FEMALE_TO_MALE = LivePitch(-12f, Rmvpe.SpeechPitch.MALE)
+
+        fun fromMode(semitones: Float, modeId: Int): LivePitch = when (modeId) {
+            MALE_TO_FEMALE.modeId -> MALE_TO_FEMALE
+            FEMALE_TO_MALE.modeId -> FEMALE_TO_MALE
+            else -> LivePitch(semitones)
+        }
+    }
+}
 
 /**
  * 流式 RVC（48k 流式模型）。
@@ -45,6 +63,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var denoiseOut = false
     private val tgIn = TorchGate(SR)
     private val tgOut = TorchGate(SR)
+    var postFxConfig: (() -> PostFxSettings)? = null
+    private val postFx = PostFx(SR)
     /** 降噪后的输入窗口（只在特征线程里读写），与 history 同长同对齐 */
     private val dnHist = FloatArray(WIN48)
     private var dnFresh = true
@@ -71,13 +91,6 @@ class LiveRvc(private val open0: (String) -> Any?) {
         fun compressQueuedSilence(keepHead: Int, want: Int, thresholdDb: Float, fade: Int): Int = 0
     }
     @Volatile var io: Io? = null
-    /**
-     * 每块完成回调（第 6 轮，传音推理节点打点用；默认 null 不影响本机变声）：[inEnd] = 这块输入在「已拉取样本」计数里的终点，
-     * [len] = 块长（样本），[tAvailNs]/[tStartNs]/[tEndNs] = 块凑齐 / 开始推理 / 输出推送完（System.nanoTime），[gated] = 静音块（没推理）。在合成线程回调
-     */
-    @Volatile var blockTrace: ((inEnd: Long, len: Int, tAvailNs: Long, tStartNs: Long, tEndNs: Long, gated: Boolean) -> Unit)? = null
-    private var pulledTotal = 0L
-
     // 档位由选中的合成器决定：标准 LEN=35（每步 0.3 s）/ 省电 LEN=55（每步 0.5 s，延迟 +0.2 s，算力约省 40%）
     @Volatile var LEN = 35; private set
     /** after-211：手动档位但本音色没有该档块长的合成器（实测 OnePlus 选「高级 0.25s」却只有 b50，延迟 1.4 s）→ 界面状态行提示；空 = 无提示 */
@@ -124,6 +137,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
         /** setVocoder 位域：低 2 位声码器、4 = HuBERT NPU、8 = 音高 FCPE（alpha.27）、16 = NEON 合并计算（PR #3 原为 8，合并时让给 FCPE） */
         const val FCPE_FLAG = 8
         const val FUSED_NEON_FLAG = 16
+        /** 与 HuBERT NPU 的第 3 位一起传入，标记随应用打包的 FP16 权重图。 */
+        internal const val HUBERT_FP16_FLAG = 32
         val NETG_FILES = ModelStore.LIVE_NETG_ALL
         const val SR = 48000
         const val T = 100                 // 流式窗口帧数（10 ms/帧）
@@ -241,7 +256,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             throw IllegalStateException("该音色是 RVC v1 模型，需要新版基础模型（hubert）。请在「模型」页重新下载该音色（会自动更新基础模型）")
     }
 
-    @Volatile var semis: Float = 0f
+    var pitchConfig: () -> LivePitch = { LivePitch() }
 
     // ---- 高级（实时变声页「高级」可调）
     /** 0=自动（测速选）1=标准 2=省电 3=高级 0.25s（标准档模型每 0.25 s 推一次，只手动选） */
@@ -494,7 +509,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var vocoder = 0; private set
     /** 返回 true = 变了，要重新加载 */
     /** HuBERT 也尝试上 NPU（setVocoder 的第 3 位，值 4） */
-    @Volatile var hubWant = false; private set
+    @Volatile private var hubNpuMode = 0
+    val hubWant get() = hubNpuMode != 0
+    private val hubertFp16Requested get() = hubNpuMode and HUBERT_FP16_FLAG != 0
     /** 最近一次测速选出的配置「声码器;HuBERT 是否 NPU」，性能测试据此自动采用 */
     @Volatile var benchCfg = ""
     /** 本次加载里有拆分声码器通路试跑/准备出错（区别于「测了但不更快」） */
@@ -502,10 +519,12 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile private var fusedNeon = false
     fun setVocoder(v: Int): Boolean {
         val backend = v and 3
-        val hubNpu = v and 4 != 0
+        val hubNpu = if (v and 4 != 0) v and (4 or HUBERT_FP16_FLAG) else 0
         val fused = rvcCanUseNeon(backend) && (v and FUSED_NEON_FLAG) != 0
-        val changed = backend != vocoder || hubNpu != hubWant || fused != fusedNeon
-        vocoder = backend; hubWant = hubNpu; fusedNeon = fused
+        val changed = backend != vocoder || hubNpu != hubNpuMode || fused != fusedNeon
+        vocoder = backend
+        hubNpuMode = hubNpu
+        fusedNeon = fused
         // 第 4 位（值 8 = FCPE_FLAG）= 音高用 FCPE。只换音高会话（后台加载、在特征线程上换），不重载 HuBERT / 合成器
         setPitch(v and FCPE_FLAG != 0)
         return changed
@@ -560,8 +579,6 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var adpfTight = true
     /** 最近一块从就绪到输出队列写入的时间，静音块按它延后送出 */
     @Volatile private var lastLagMs = 0L
-    /** 最近一块从收齐输入到写入输出队列的毫秒数，传音推理节点上报用。 */
-    val lagMs: Long get() = lastLagMs
     private var blkSeq = 0L
     private var gated = 0L
     /** 拖尾剩余块数（只在 featExec 单线程里读写） */
@@ -785,11 +802,11 @@ class LiveRvc(private val open0: (String) -> Any?) {
             measuredDim = dim
             val previousDim = emb
             emb = dim
-            val v1 = dim == 256 && !hubWant
+            val v1 = dim == 256 && (!hubWant || qnnDirProvider == null)
             // Switch feature weights only after previous work has drained. Cross-version voices reload at a block boundary.
             val current = hubert
             if (current != null && ((current.outputNames == setOf("feat9") && !v1) ||
-                    (v1 && previousDim != dim) || (hubertNpu && previousDim != dim))) {
+                    (v1 && previousDim != dim) || (hubertNpu && (!hubWant || !hubertFp16Requested && previousDim != dim)))) {
                 current.closeOwned()
                 hubert = null; hubertNpu = false; benchFeatMs = 0L
             }
@@ -1280,7 +1297,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         startT = System.nanoTime(); synchronized(trouble) { trouble.clear() }
         // 上次运行高级 0.25s 跟不上退回了标准：重新开始时恢复
         if (tier == 3 && LEN == 35 && CUT == 0 && netG != null) { CUT = 5; L.i("live 高级 0.25s：恢复每步 ${BLOCK * 10}ms"); onConfig?.invoke(BLOCK * 10) }
-        history.clear(); fresh = 0; sinceSub = 0; pulledTotal = 0; dnFresh = true; tgIn.reset(); tgOut.reset(); prevTail = null; dropped = 0; gated = 0; blkSeq = 0; synchronized(this) { wWork.clear(); wFeat.clear(); wSyn.clear(); wLag.clear(); stFeat.clear(); stSyn.clear(); stLag.clear(); stPre.clear(); stDec.clear(); nBlocks = 0; nOver = 0
+        history.clear(); fresh = 0; sinceSub = 0; dnFresh = true; tgIn.reset(); tgOut.reset(); prevTail = null; dropped = 0; gated = 0; blkSeq = 0; synchronized(this) { wWork.clear(); wFeat.clear(); wSyn.clear(); wLag.clear(); stFeat.clear(); stSyn.clear(); stLag.clear(); stPre.clear(); stDec.clear(); nBlocks = 0; nOver = 0
             stQueue.clear(); stWait.clear(); stLagIn.clear(); stCapDrops = 0; stCapMs = 0; capDrops = 0; capDroppedSamples = 0
             stSilMs = 0; silenceTrimmedSamples = 0; admitDrops = 0; wAdm.clear(); twDrop0 = 0; twGated0 = 0 }
         runStartNs = System.nanoTime()
@@ -1290,12 +1307,16 @@ class LiveRvc(private val open0: (String) -> Any?) {
             "NPU退NEON=${if (npuGreyNeon) "开" else "关"} 块长=${BLOCK * 10}ms 线程=$effF/$effS${if (serial) " 串行" else ""} " +
             "平台=${if (CpuPin.mediaTek) "天玑" else "非天玑"} 在途上限=${if (adaptiveCpu) "3（排队等名额）" else "2–3（满则丢块，alpha.27）"}")
         spk.reset(); focus?.reset()
-        synExec.execute { outGain = 1f; hint.start(affinity.stageTids, activeHintHelpers(), RvcAdpf.targetNs(BLOCK * 10, adpfTight), RvcAdpf.label(adpfTight)) }
+        synExec.execute {
+            outGain = 1f
+            postFx.reset()
+            hint.start(affinity.stageTids, activeHintHelpers(), RvcAdpf.targetNs(BLOCK * 10, adpfTight), RvcAdpf.label(adpfTight))
+        }
         // 停了一阵再开始（没重新 load）：首块到来前在特征线程上先跑一遍热身，与首块录音并行
         if (hubert != null && f0 != null && System.nanoTime() - lastFeatT > 10_000_000_000L) featExec.execute {
             if (running) runCatching { L.i("live 开始前预热特征模型（闲置 ${(System.nanoTime() - lastFeatT) / 1_000_000_000}s）：${warmFeat(1)}") }
         }
-        L.i("live 开始，semis=$semis inputBackpressure=${if (io is BufferedIo) "source-fifo" else "caller-paced"}" +
+        L.i("live 开始，pitch=${pitchConfig()} inputBackpressure=${if (io is BufferedIo) "source-fifo" else "caller-paced"}" +
             if (spk.active) "，声纹门限 放行阈值=${"%.2f".format(spk.threshold)} 拦截阈值=${"%.2f".format(spk.blockThreshold)}" else "")
         pump = Thread({
             try { boost(); pumpLoop() }
@@ -1486,7 +1507,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
             val ne = embOf(ns)
             val wanted = if (ne == 256) "feat9" else "feat"
             if (ne != emb && ne == 256 && !hubWant) newHub = openV1Head()
-            if (newHub == null && ne != emb && (hubertNpu || wanted !in hubert!!.outputNames)) {
+            if (newHub == null && ne != emb && (hubertNpu && !hubertFp16Requested || wanted !in hubert!!.outputNames)) {
                 val source = open(ModelStore.HUBERT) ?: return "缺 HuBERT 基础模型"
                 newHub = affinity.featurePool(effF) {
                     if (source is File) OrtLoad.create(env, source) { sessionOptions(effF, true) }
@@ -1793,7 +1814,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 val step = collecting
                 val take = minOf(step - fresh, got.size - pos)
                 history.append(got, pos, take)
-                pos += take; fresh += take; sinceSub += take; pulledTotal += take
+                pos += take; fresh += take; sinceSub += take
                 if (fresh < step) break
                 fresh = 0
                 val id = ++blkSeq
@@ -1881,7 +1902,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 }
                 val win = history.snapshot()
                 val adv = sinceSub; sinceSub = 0
-                submit(block, win, id, readyNs, adv, voiceEnd - (got.size - pos), pulledTotal, qMs)
+                submit(block, win, id, readyNs, adv, voiceEnd - (got.size - pos), qMs)
             }
         }
     }
@@ -1900,7 +1921,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
     }
 
     /** 跳过推理的块（静音门限 / 声纹门限）：送一块静音，按最近一块真实推理的延迟送出 */
-    private fun emitSilence(block: RvcBlockOrder.Block, tAvail: Long, inEnd: Long = -1L, tStart: Long = tAvail) {
+    private fun emitSilence(block: RvcBlockOrder.Block, tAvail: Long) {
         // 静音块也要按真实推理的延迟送出：否则静音→说话时输出时间轴突然往后跳一个推理延迟（~360ms），
         // shell 侧先断流再积压，积压被裁掉就是「说到一半被吞」（alpha103 真机日志）
         synExec.execute {
@@ -1915,7 +1936,6 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 outGain = 1f
                 emit(FloatArray(block.samples + XF))
                 expireRuntimeTrial(block.samples * 1000 / SR)
-                if (inEnd >= 0) blockTrace?.let { cb -> runCatching { cb(inEnd, block.samples, tAvail, tStart, System.nanoTime(), true) } }
                 health.overBudget(false)
             } catch (_: InterruptedException) {
             } finally { blockOrder.finish() }
@@ -1930,9 +1950,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
     }
 
     /** [vpEnd] = 该块在声纹门限缓冲里的结束位置（SpeakerGate.mark） */
-    private fun submit(block: RvcBlockOrder.Block, win48raw: FloatArray, id: Long, tAvail: Long, adv: Int, vpEnd: Long, inEnd: Long, inQueueMs: Long = 0L) {
+    private fun submit(block: RvcBlockOrder.Block, win48raw: FloatArray, id: Long, tAvail: Long, adv: Int, vpEnd: Long, inQueueMs: Long = 0L) {
         val blockMs = block.samples * 1000 / SR
-        val sh = semis
+        val shift = pitchConfig()
         featExec.execute {
             try {
                 val serialBlock = serial
@@ -1951,7 +1971,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 if (decision == RvcSpeechGate.Decision.QUIET || zeroTail) {
                     gated++
                     if (L.enabled) L.m("live 块#$id 静音（${"%.0f".format(db)}dB < $threshold）跳过推理 gate=QUIET blockMs=$blockMs zeroTail=$zeroTail")
-                    emitSilence(block, tAvail, inEnd, t0)
+                    emitSilence(block, tAvail)
                     return@execute
                 }
                 // 声纹门限：静音门限放行的块，与 HuBERT/RMVPE 并行算声纹（约每 2 块算一次），合成前取结果
@@ -1971,7 +1991,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 val f0 = FloatArray(T) { i -> f0All[minOf(i + 1, f0All.size - 1)] }
                 // phone 第 i 帧与 f0[i]（= f0All[i+1]）对应；清音帧按 protect 混回未检索的原特征（与文件变声 RvcPipeline 同口径）
                 val nProt = hub.raw?.let { micmask.core.Protect.applyFlat(phone, it, emb, T, f0, pr) } ?: -1
-                val (pitch, pitchf) = Rmvpe.f0ToPitch(f0, sh)
+                val (pitch, pitchf) = Rmvpe.f0ToPitch(f0, shift.semitones, shift.speechPitch)
                 lastFeatMs = (System.nanoTime() - t0) / 1_000_000
                 val featMs = lastFeatMs
                 val tQ = System.nanoTime()
@@ -1980,7 +2000,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 val vpLow = spk.active && !spk.pass(vpEnd)
                 if (vpLow && SpeakerGate.ATTEN_DB <= -60f) {
                     if (spk.blocked % 10 == 1L) L.m("live 块#$id 声纹不符（放行阈值 ${"%.2f".format(spk.threshold)}），跳过合成、输出静音")
-                    emitSilence(block, tAvail, inEnd, t0)
+                    emitSilence(block, tAvail)
                     return@execute
                 }
                 if (vpLow && spk.blocked % 10 == 1L) L.m("live 块#$id 声纹不符（放行阈值 ${"%.2f".format(spk.threshold)} / 拦截 ${"%.2f".format(spk.blockThreshold)}），压低 ${SpeakerGate.ATTEN_DB.toInt()}dB")
@@ -2004,7 +2024,6 @@ class LiveRvc(private val open0: (String) -> Any?) {
                         lastSynMs = (t2 - t1) / 1_000_000
                         val emitted = emit(y)
                         val t3 = System.nanoTime()
-                        blockTrace?.let { cb -> runCatching { cb(inEnd, block.samples, tAvail, t0, t3, false) } }
                         val lag = (t3 - tAvail) / 1_000_000
                         if (trace) {
                             val tailLevels = if (decision == RvcSpeechGate.Decision.TAIL && emitted != null)
@@ -2101,17 +2120,14 @@ class LiveRvc(private val open0: (String) -> Any?) {
     private fun emit(y: FloatArray): ShortArray? {
         if (!running) return null
         val samples = y.size - XF
-        val out = ShortArray(samples)
         val tail = prevTail
-        for (i in out.indices) {
-            var v = y[i]
-            if (i < XF) {
-                val p = tail?.get(i) ?: 0f
-                v = p * (1f - fadeIn[i]) + v * fadeIn[i]
-            }
-            out[i] = (v * 32767f).toInt().coerceIn(-32768, 32767).toShort()
-        }
         prevTail = y.copyOfRange(samples, y.size)
+        for (i in 0 until minOf(samples, XF)) {
+            val p = tail?.get(i) ?: 0f
+            y[i] = p * (1f - fadeIn[i]) + y[i] * fadeIn[i]
+        }
+        postFxConfig?.let { postFx.process(y, samples, it()) }
+        val out = ShortArray(samples) { i -> (y[i] * 32767f).toInt().coerceIn(-32768, 32767).toShort() }
         io?.push(out)
         return out
     }
@@ -2147,22 +2163,73 @@ class LiveRvc(private val open0: (String) -> Any?) {
         if (!QnnVocoder.init(dir)) return featMs
         val cpu = hubert ?: return featMs
         val t = System.nanoTime()
-        val s = QnnHubert.open(env, dir, f, 16320, cpu, featOut()) ?: run { if (QnnHubert.knownBad(f) != null) hubNpuNote = "HuBERT NPU：本机不支持"; return featMs }
-        val z = FloatArray(16320) { (Math.random().toFloat() - 0.5f) * 0.1f }
-        var ms = 0L
-        // phone15：试跑出错（如 QNN 6033）时必须关掉这个 QNN 会话再抛出。以前直接抛出、会话泄漏，HTP 资源不释放，
-        // 紧接着 NPU 声码器试跑就报 6031（11-28 21:42 性能测试），于是性能测试把声码器钉成了 ORT 整图
-        try {
-            QnnHubert.run(env, s, z, featOut())
-            repeat(3) { val a = System.nanoTime(); QnnHubert.run(env, s, z, featOut()); ms += System.nanoTime() - a }
-        } catch (e: Throwable) { runCatching { s.close() }; QnnHubert.markBad(f, "试跑出错：${e.message ?: e.javaClass.simpleName}"); hubNpuNote = "HuBERT NPU：本机不支持"; throw e }
-        ms /= 3_000_000
+        val speech16 = if (hubertFp16Requested) {
+            val speech = BenchmarkSpeech.read48k()
+            val start = (speech.size - WIN48) / 2
+            LiveDecimator().process(FloatArray(WIN48) { speech[start + it] / 32768f })
+        } else null
+        val s = QnnHubert.open(env, dir, f, WIN48 / 3, cpu, featOut(), speech16) ?: run {
+            if (hubertFp16Requested || QnnHubert.knownBad(f) != null) hubNpuNote = "HuBERT NPU 校验未通过，使用 CPU"
+            return featMs
+        }
+        val ms = try {
+            if (speech16 != null) benchFp16Hubert(cpu, s, speech16) else {
+                val z = FloatArray(WIN48 / 3) { (Math.random().toFloat() - 0.5f) * 0.1f }
+                QnnHubert.run(env, s, z, featOut())
+                val started = System.nanoTime()
+                repeat(3) { QnnHubert.run(env, s, z, featOut()) }
+                (System.nanoTime() - started) / 3_000_000
+            }
+        } catch (e: Throwable) {
+            runCatching { s.close() }
+            QnnHubert.markBad(f, "试跑出错：${e.message ?: e.javaClass.simpleName}")
+            hubNpuNote = "HuBERT NPU 试跑失败，使用 CPU"
+            throw e
+        }
+        if (ms == null || (speech16 == null && hubMs > 0 && ms >= hubMs)) {
+            hubNpuNote = "HuBERT NPU 不比 CPU 快，使用 CPU"
+            L.w("live $hubNpuNote")
+            s.close()
+            return featMs
+        }
         L.i("live NPU HuBERT 就绪：${ms}ms（CPU ${hubMs}ms），用时 ${(System.nanoTime() - t) / 1_000_000}ms")
-        if (hubMs > 0 && ms >= hubMs) { L.w("live NPU HuBERT 不比 CPU 快，不用"); s.close(); return featMs }
         hubert = s; hubertNpu = true; runCatching { cpu.closeOwned() }
         val nf = if (hubMs > 0) featMs - hubMs + ms else featMs
         benchFeatMs = nf; hubMs = ms
         return nf
+    }
+
+    /** 两个输出头都要快于 CPU，才能在热切换音色时继续使用同一个 HTP 会话。 */
+    private fun benchFp16Hubert(cpu: OrtSession, htp: OrtSession, speech: FloatArray): Long? = featExec.measure {
+        fun time(session: OrtSession, dim: Int): Long {
+            val start = System.nanoTime()
+            runHubert(speech, s = session, dimension = dim)
+            return System.nanoTime() - start
+        }
+        var selectedMs = 0L
+        for (dim in intArrayOf(256, 768)) {
+            time(cpu, dim)
+            time(htp, dim)
+            val cpuTimes = LongArray(5)
+            val htpTimes = LongArray(5)
+            for (i in cpuTimes.indices) {
+                if (i % 2 == 0) {
+                    cpuTimes[i] = time(cpu, dim)
+                    htpTimes[i] = time(htp, dim)
+                } else {
+                    htpTimes[i] = time(htp, dim)
+                    cpuTimes[i] = time(cpu, dim)
+                }
+            }
+            cpuTimes.sort()
+            htpTimes.sort()
+            val cpuMedian = cpuTimes[2]
+            val htpMedian = htpTimes[2]
+            L.i("live HuBERT ${dim}维试跑：CPU ${cpuMedian / 1_000_000}ms，HTP ${htpMedian / 1_000_000}ms（中位数）")
+            if (htpMedian >= cpuMedian) return@measure null
+            if (dim == emb) selectedMs = htpMedian / 1_000_000
+        }
+        selectedMs
     }
 
     /** HuBERT 结果：[phone] 已按流式窗口对齐（可能混了检索）；[raw] 仅在 keepRaw 且用了检索时给出同布局的未检索特征（无声段保护用） */
@@ -2170,6 +2237,26 @@ class LiveRvc(private val open0: (String) -> Any?) {
 
     private fun runHubert(x: FloatArray, ix: micmask.core.FaissIvfIndex? = null, rate: Float = 0f,
                           s: OrtSession = hubert!!, dimension: Int = emb, keepRaw: Boolean = false): HubertOut {
+        try {
+            return inferHubert(x, ix, rate, s, dimension, keepRaw)
+        } catch (e: OrtException) {
+            if (s !== hubert || !hubertNpu || !hubertFp16Requested) throw e
+            val source = open(ModelStore.HUBERT) as? File ?: throw e
+            QnnHubert.markBad(source, "运行失败：${e.message ?: e.javaClass.simpleName}")
+            L.e("live NPU HuBERT 运行失败，切回 CPU", e)
+            val cpu = affinity.featurePool(effF) { OrtLoad.create(env, source) { sessionOptions(effF, true) } }
+            hubert = cpu
+            hubertNpu = false
+            benchFeatMs = 0L
+            hubNpuNote = "HuBERT NPU 运行失败，使用 CPU"
+            benchCfg = benchCfg.replaceFirst(";1", ";0")
+            runCatching { s.closeOwned() }
+            return inferHubert(x, ix, rate, cpu, dimension, keepRaw)
+        }
+    }
+
+    private fun inferHubert(x: FloatArray, ix: micmask.core.FaissIvfIndex?, rate: Float,
+                            s: OrtSession, dimension: Int, keepRaw: Boolean): HubertOut {
         val name = s.inputNames.first()
         OnnxTensor.createTensor(env, RvcFeatureInput.fill(x), longArrayOf(1, x.size.toLong())).use { tin ->
             val want = (if (dimension == 256) "feat9" else "feat").takeIf { it in s.outputNames } ?: s.outputNames.first()

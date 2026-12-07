@@ -12,10 +12,8 @@ import java.io.OutputStream
 import java.nio.FloatBuffer
 
 /**
- * HuBERT 上骁龙 NPU：基础模型 hubert_dyn8.onnx 是动态量化（DynamicQuantizeLinear + MatMulInteger），QNN 不支持。
- * 在本机把每条 MatMulInteger 链改写成 MatMul(x, DequantizeLinear(int8 权重, 按列 scale/zp))，
- * 权重仍是原来的 int8（文件大小不变，免额外下载），再按固定输入长度交给 QNN HTP fp16 生成上下文缓存。
- * 宿主验证：改写后与 fp32 原模型 cos 0.999（原 dyn8 为 0.989）。
+ * HuBERT 上骁龙 NPU。内置 FP16 权重图固定输入长度后直接由 ORT 折叠常量，再整图交给 HTP。
+ * 兼容版 INT8 的动态量化链改写成 MatMul 和按列反量化权重，再交给 HTP。
  */
 object QnnHubert {
     const val CHECK_COS = 0.97
@@ -128,7 +126,7 @@ object QnnHubert {
 
     /**
      * 打开 NPU 版 HuBERT。n = 输入采样数（固定），ref = 当前 CPU 版会话（首次校验用）。
-     * 缓存放在 hubert 文件旁：<stem>.qnn<n>_<架构>_<版本>.ctx.onnx / .json
+     * 缓存放在 HuBERT 文件旁，按模型指纹和输出头区分。
      */
     // ---- round7 N16：NPU HuBERT 在某些机型必失败（vivo V2425A / SM8650 / QNN 2.42.0 V75：每次 QNN graph execute error 6033），
     // 以前只有「余弦不达标」才落盘，试跑抛异常的不记，每次开变声 / 性能测试都白加载 1–3 s。按 SoC + QNN 版本 + 模型指纹记住，之后直接跳过
@@ -184,13 +182,20 @@ object QnnHubert {
         "QNN 分区 $ep 个，CPU 节点 ${ops.values.sum()} 个${if (ops.isNotEmpty()) "（" + ops.entries.sortedByDescending { it.value }.take(8).joinToString(" ") { "${it.key}×${it.value}" } + "）" else ""}"
     }.getOrElse { "读取失败：${it.javaClass.simpleName}" }
 
-    fun open(env: OrtEnvironment, dir: File, src: File, n: Int, ref: OrtSession, outName: String): OrtSession? {
+    /** 内置版传入用于校验两个输出头的人声，两个头共用同一份整图缓存。 */
+    fun open(env: OrtEnvironment, dir: File, src: File, n: Int, ref: OrtSession, outName: String,
+             fp16Probe: FloatArray? = null): OrtSession? {
         val arch = QnnPack.deviceArch() ?: return null
         knownBad(src)?.let { L.w("NPU HuBERT：本机不支持（之前判定：$it），跳过，用 CPU"); return null }
-        val base = File(src.parentFile, src.name.removeSuffix(".onnx") + ".qnn${n}_${arch}_${QnnPack.VERSION}")
+        val fp16 = fp16Probe != null
+        val variant = if (fp16) "fp16_${env.version}" else outName
+        val base = File(src.parentFile, "${src.nameWithoutExtension}.qnn${n}_${arch}_${QnnPack.VERSION}_${fingerprint(src)}_$variant")
         val ctx = File(base.path + ".ctx.onnx"); val meta = File(base.path + ".json")
-        if (meta.isFile && runCatching { !org.json.JSONObject(meta.readText()).optBoolean("ok", true) }.getOrDefault(false)) {
-            L.w("NPU HuBERT：之前判定不可用（${runCatching { org.json.JSONObject(meta.readText()).optString("why") }.getOrNull()}）"); return null
+        val verdict = if (meta.isFile) runCatching { org.json.JSONObject(meta.readText()) }.getOrNull() else null
+        val validated = runCatching { verdict?.getBoolean("ok") }.getOrNull()
+        if (validated == false) {
+            L.w("NPU HuBERT：之前判定不可用（${verdict?.optString("why")}）")
+            return null
         }
         fun fail(why: String, e: Throwable? = null): OrtSession? {
             if (e != null) L.e("NPU HuBERT：$why", e) else L.w("NPU HuBERT：$why")
@@ -198,41 +203,84 @@ object QnnHubert {
             return null
         }
         val t0 = System.nanoTime(); var genMs = 0L
-        if (!ctx.isFile || ctx.length() == 0L) {
+        val compiling = !ctx.isFile || ctx.length() == 0L
+        if (compiling) {
             val g = File(base.path + ".dq.onnx")
             try {
-                val c = rewrite(src, g)
-                L.i("NPU HuBERT：已改写 $c 个动态量化矩阵乘（${g.length() shr 20} MB，${(System.nanoTime() - t0) / 1_000_000}ms）")
-                env.createSession(g.absolutePath, opts(dir, ctx, n)).close()
-            } catch (e: Throwable) { ctx.delete(); return fail("生成 QNN 上下文失败", e) } finally { g.delete() }
+                val input = if (fp16) src else {
+                    val count = rewrite(src, g)
+                    check(count > 0) { "HuBERT 不是受支持的动态 INT8 图" }
+                    L.i("NPU HuBERT：已改写 $count 个动态量化矩阵乘（${g.length() shr 20} MB）")
+                    g
+                }
+                meta.delete()
+                writeAtomic(ctx) { tmp ->
+                    // ORT requires the context output path to be absent before compilation.
+                    check(tmp.delete())
+                    opts(dir, tmp, n, fp16).use { options -> env.createSession(input.absolutePath, options).close() }
+                    check(tmp.length() > 0) { "QNN 未生成上下文" }
+                }
+            } catch (e: Throwable) { return fail("生成 QNN 上下文失败", e) } finally { g.delete() }
             genMs = (System.nanoTime() - t0) / 1_000_000
-            L.i("NPU HuBERT：已生成 QNN 上下文 ${ctx.name}（${ctx.length() shr 10} KB，${genMs}ms）；${ctxSummary(ctx)}")
+            val placement = if (fp16) "HTP 整图" else ctxSummary(ctx)
+            L.i("NPU HuBERT：已生成 QNN 上下文 ${ctx.name}（${ctx.length() shr 10} KB，${genMs}ms） $placement")
         }
         val t1 = System.nanoTime()
-        val s = try { env.createSession(ctx.absolutePath, opts(dir, null, n)) } catch (e: Throwable) {
+        val s = try { opts(dir, null, n, fp16).use { env.createSession(ctx.absolutePath, it) } } catch (e: Throwable) {
             L.e("NPU HuBERT：从缓存加载失败，删缓存下次重建", e); ctx.delete(); return null
         }
         L.i("NPU HuBERT：加载 ${(System.nanoTime() - t1) / 1_000_000}ms${if (genMs > 0) " · 首次编译 ${genMs}ms" else ""}")
-        if (!meta.isFile) {
+        if (compiling || validated != true) {
             val cos = runCatching {
-                val x = FloatArray(n) { i -> (kotlin.math.sin(i * 0.031) * 0.3 + kotlin.math.sin(i * 0.0071) * 0.2 + (Math.random() - 0.5) * 0.05).toFloat() }
-                val a = run(env, ref, x, outName); val bb = run(env, s, x, outName)
-                var sum = 0.0; var m = 0
-                for (i in 0 until minOf(a.size, bb.size)) {
-                    var ab = 0.0; var aa = 0.0; var b2 = 0.0
-                    for (j in a[i].indices) { ab += a[i][j] * bb[i][j]; aa += a[i][j] * a[i][j]; b2 += bb[i][j] * bb[i][j] }
-                    sum += ab / kotlin.math.sqrt(aa * b2 + 1e-30); m++
+                val x = fp16Probe ?: FloatArray(n) { i ->
+                    (kotlin.math.sin(i * 0.031) * 0.3 + kotlin.math.sin(i * 0.0071) * 0.2 + (Math.random() - 0.5) * 0.05).toFloat()
                 }
-                sum / maxOf(m, 1)
-            }.onFailure { L.e("NPU HuBERT 校验出错 ${qnnErrName(it.message)}", it); markBad(src, "校验出错：${qnnErrName(it.message).ifEmpty { it.message ?: it.javaClass.simpleName }}") }.getOrNull()
-            if (cos == null || cos.isNaN()) { s.close(); return null }
-            val ok = cos >= CHECK_COS
-            val why = "与 CPU 版平均余弦相似度 ${"%.4f".format(cos)}（阈值 $CHECK_COS）"
+                val heads = if (fp16) listOf("feat9", "feat") else listOf(outName)
+                heads.associateWith { head ->
+                    if (fp16) check(head in ref.outputNames && head in s.outputNames) { "HuBERT 缺少 $head 输出" }
+                    val a = run(env, ref, x, head)
+                    val b = run(env, s, x, head)
+                    if (fp16) {
+                        val frames = (n - 400) / 320 + 1
+                        val width = if (head == "feat9") 256 else 768
+                        check(a.size == frames && b.size == frames &&
+                            (a.asSequence() + b.asSequence()).all { it.size == width && it.all(Float::isFinite) }) { "HuBERT $head 输出无效" }
+                    }
+                    meanCosine(a, b)
+                }
+            }.onFailure {
+                L.e("NPU HuBERT 校验出错 ${qnnErrName(it.message)}", it)
+                markBad(src, "校验出错：${qnnErrName(it.message).ifEmpty { it.message ?: it.javaClass.simpleName }}")
+            }.getOrNull()
+            if (cos == null) { s.close(); return null }
+            val ok = cos.values.all { it.isFinite() && it >= CHECK_COS }
+            val why = cos.entries.joinToString("，", prefix = "与 CPU 版平均余弦相似度 ") { (head, value) ->
+                "$head ${"%.4f".format(value)}"
+            } + "（阈值 $CHECK_COS）"
             L.i("NPU HuBERT 校验：$why → ${if (ok) "通过" else "不通过"}")
-            meta.writeText(org.json.JSONObject().put("ok", ok).put("why", why).toString())
+            runCatching { writeAtomic(meta) { it.writeText(org.json.JSONObject().put("ok", ok).put("why", why).toString()) } }
             if (!ok) { s.close(); ctx.delete(); return null }
         }
         return s
+    }
+
+    private fun meanCosine(a: Array<FloatArray>, b: Array<FloatArray>): Double {
+        val frames = minOf(a.size, b.size)
+        var sum = 0.0
+        for (i in 0 until frames) {
+            var ab = 0.0
+            var aa = 0.0
+            var bb = 0.0
+            for (j in a[i].indices) {
+                val x = a[i][j].toDouble()
+                val y = b[i][j].toDouble()
+                ab += x * y
+                aa += x * x
+                bb += y * y
+            }
+            sum += ab / kotlin.math.sqrt(aa * bb + 1e-30)
+        }
+        return sum / maxOf(frames, 1)
     }
 
     fun run(env: OrtEnvironment, s: OrtSession, x: FloatArray, outName: String): Array<FloatArray> {
@@ -249,17 +297,19 @@ object QnnHubert {
         }
     }
 
-    private fun opts(dir: File, gen: File?, n: Int): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
-        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        setIntraOpNumThreads(2); setInterOpNumThreads(1)
+    private fun opts(dir: File, gen: File?, n: Int, fp16: Boolean) = OrtSession.SessionOptions().apply {
+        // 固定 T 后，BASIC_OPT 会在 QNN 分区前折叠形状运算和 FP16 权重 Cast。
+        setOptimizationLevel(if (fp16) OrtSession.SessionOptions.OptLevel.BASIC_OPT else OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        setIntraOpNumThreads(2)
+        setInterOpNumThreads(1)
         setSymbolicDimensionValue("T", n.toLong())
+        if (fp16) addConfigEntry("session.disable_cpu_ep_fallback", "1")
         addQnn(mapOf(
             "backend_path" to File(dir, "libQnnHtp.so").absolutePath,
             "htp_performance_mode" to "burst",
             "enable_htp_fp16_precision" to "1",
             "htp_graph_finalization_optimization_mode" to "3",
         ))
-        // 个别算子 HTP 不支持时允许留在 CPU（生成的上下文模型里会是 EPContext + CPU 节点）
         if (gen != null) {
             addConfigEntry("ep.context_enable", "1")
             addConfigEntry("ep.context_file_path", gen.absolutePath)

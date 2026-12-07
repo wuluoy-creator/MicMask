@@ -18,7 +18,11 @@ import java.nio.ByteOrder
  *
  * [modelDirs] 按优先级排列，逐个目录找同名文件（外部私有目录 / 内部私有目录）。
  */
-class VcEngine(private val modelDirs: List<File>) {
+class VcEngine(
+    private val modelDirs: List<File>,
+    private val hubertFile: File,
+    private val rmvpeFile: File,
+) {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private var netG: OrtSession? = null
@@ -88,12 +92,12 @@ class VcEngine(private val modelDirs: List<File>) {
 
         val t0 = System.currentTimeMillis()
 
-        val fHubert = need(ModelStore.HUBERT)
-        onLog(tr("加载 HuBERT ... {0}", fHubert.parentFile?.name))
+        val fHubert = hubertFile
+        onLog(tr("加载 HuBERT ... {0}", fHubert.name))
         L.i("load hubert: ${fHubert.absolutePath} (${fHubert.length() / 1048576} MB)")
         hubert = env.createSession(fHubert.absolutePath, opts)
 
-        val fRmvpe = need(ModelStore.RMVPE)
+        val fRmvpe = rmvpeFile
         onLog(tr("加载 RMVPE ..."))
         L.i("load rmvpe: ${fRmvpe.absolutePath} (${fRmvpe.length() / 1048576} MB)")
         rmvpe = env.createSession(fRmvpe.absolutePath, opts)

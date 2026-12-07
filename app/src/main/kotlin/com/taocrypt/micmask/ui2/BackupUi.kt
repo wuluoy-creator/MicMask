@@ -35,7 +35,7 @@ import top.yukonga.miuix.kmp.window.WindowDialog
 
 private fun sizeText(b: Long) = if (b >= 1048576) "%.1f MB".format(b / 1048576.0) else "${(b + 1023) / 1024} KB"
 
-/** 设置 → 其他 →「备份与恢复」（电池白名单下面）：纯本地，SAF 选位置，单个 zip，不含模型 */
+/** 设置 → 备份与恢复：纯本地，SAF 选位置，单个 zip，不含模型 */
 @Composable
 fun BackupRestorePreference(vm: MainViewModel, st: UiState) {
     val ctx = LocalContext.current
@@ -72,10 +72,10 @@ fun BackupRestorePreference(vm: MainViewModel, st: UiState) {
         }
     }
 
-    ArrowPreference(title = tr("备份与恢复"), summary = tr("把设置、预设、音效、声纹等备份到本地文件，不含模型"), onClick = { menu = true })
+    ArrowPreference(title = tr("备份与恢复"), summary = tr("把设置和声纹备份到本地文件"), onClick = { menu = true })
 
     if (menu) WindowDialog(show = true, title = tr("备份与恢复"),
-        summary = tr("备份全部自定义内容：设置、用户预设、模型仓库地址、音色别名与排序、音效、声纹录入、常用语音。不含模型和音色文件，也不含日志、录音和输出。文件只保存在你选的位置，不会上传。"),
+        summary = tr("备份设置、模型仓库、音色别名与排序、声纹录入。备份文件保存在你选的位置。"),
         onDismissRequest = { if (busy == null) menu = false }) {
         Column {
             busy?.let { Text(it, fontSize = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(bottom = 8.dp)) }
@@ -97,16 +97,15 @@ fun BackupRestorePreference(vm: MainViewModel, st: UiState) {
                 val lines = buildList {
                     add(tr("备份时间：{0}", m.createdAt.ifBlank { "?" }))
                     add(tr("来自版本：{0}", m.appVersionName))
-                    add(tr("设置项：{0} 个（其中用户预设 {1} 个、模型仓库 {2} 个、音色别名 {3} 个）",
-                        u.prefs.values.sumOf { it.size }, c["userPresets"] ?: 0, c["repos"] ?: 0, c["voiceAliases"] ?: 0))
-                    add(tr("音效 {0} 个文件 · 声纹 {1} 个文件 · 常用语音 {2} 个文件",
-                        u.files["sounds"].orEmpty().size, u.files["voiceprint"].orEmpty().size, u.files["tts_library"].orEmpty().size))
+                    add(tr("设置项：{0} 个（模型仓库 {1} 个、音色别名 {2} 个）",
+                        u.prefs.values.sumOf { it.size }, c["repos"] ?: 0, c["voiceAliases"] ?: 0))
+                    add(tr("声纹文件 {0} 个", u.files["voiceprint"].orEmpty().size))
                 }
                 Text(lines.joinToString("\n"), fontSize = 14.sp)
                 if (BackupManager.fromNewer(m)) Text(tr("这个备份来自更新的版本，本机版本不认识的设置会被忽略，其余照常恢复。"),
                     fontSize = 13.sp, color = MiuixTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
                 if (running) Text(tr("变声正在运行，恢复前会先停止变声。"), fontSize = 13.sp, color = MiuixTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
-                Text(tr("恢复会覆盖本机当前的设置、预设、音效、声纹和常用语音（已下载的模型不受影响），完成后需要重启 App。"),
+                Text(tr("恢复会覆盖本机设置和声纹。完成后需要重启 App。"),
                     fontSize = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(top = 8.dp))
                 busy?.let { Text(it, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp)) }
                 Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

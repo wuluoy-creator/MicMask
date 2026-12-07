@@ -8,7 +8,9 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.state.ToggleableState
 import top.yukonga.miuix.kmp.basic.Checkbox
+import android.content.Context
 import android.content.Intent
+import android.media.MediaPlayer
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,6 +18,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -24,7 +27,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.taocrypt.micmask.MainViewModel
@@ -50,6 +53,7 @@ import com.taocrypt.micmask.UiState
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.LinearProgressIndicator
+import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -60,68 +64,80 @@ import top.yukonga.miuix.kmp.window.WindowDialog
 import java.io.File
 import kotlin.math.roundToInt
 
+private val Pad2 = PaddingValues(horizontal = 12.dp)
+internal val Dim @Composable get() = MiuixTheme.colorScheme.onSurfaceVariantSummary
+
+/** 单实例试听播放器：同时只有一条在响 */
+private class ClipPlayer {
+    var playingKey: String? by mutableStateOf(null)
+        private set
+    private var mp: MediaPlayer? = null
+    fun toggle(ctx: Context, key: String, file: File) {
+        if (playingKey == key) { stop(); return }
+        stop()
+        try {
+            val p = MediaPlayer()
+            p.setDataSource(file.absolutePath); p.prepare()
+            p.setOnCompletionListener { if (playingKey == key) playingKey = null }
+            p.start(); mp = p; playingKey = key
+        } catch (t: Throwable) {
+            Toast.makeText(ctx, tr("播放失败：{0}", t.message), Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun isPlaying(key: String) = playingKey == key
+    fun stop() { runCatching { mp?.release() }; mp = null; playingKey = null }
+}
+
+/** 带标题、数值和说明的滑块 */
+@Composable
+private fun LabeledSlider(title: String, value: String, hint: String?, v: Float, range: ClosedFloatingPointRange<Float>,
+                           steps: Int = 0, enabled: Boolean = true, onValueClick: (() -> Unit)? = null, onChange: (Float) -> Unit) {
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), fontSize = 15.sp)
+            Text(value, fontSize = 13.sp, color = MiuixTheme.colorScheme.primary, modifier = if (onValueClick != null && enabled) Modifier.clickable { onValueClick() } else Modifier)
+        }
+        if (hint != null) Text(hint, fontSize = 12.sp, color = Dim)
+        Spacer(Modifier.height(6.dp))
+        Slider(value = v.coerceIn(range.start, range.endInclusive), onValueChange = onChange, valueRange = range, steps = steps, enabled = enabled)
+    }
+}
+
 /**
- * 文件变声（句级，原版功能迁移）：选音频或录音 → 整段 RVC 转换（支持音色检索、无声段保护）→ 试听 / 设为待发送。
+ * 文件变声（句级，原版功能迁移）：选音频或录音 → 整段 RVC 转换（支持音色检索、无声段保护）→ 试听 / 导出 / 分享。
  * 用的是句级三件套（hubert + rmvpe + net_g），不是实时流式模型。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun FilePage(vm: MainViewModel, st: UiState) {
+internal fun FilePage(
+    vm: MainViewModel,
+    st: UiState,
+    bottom: Dp,
+    openModels: () -> Unit,
+    openParams: () -> Unit,
+) {
     val ctx = LocalContext.current
     val clip = remember { ClipPlayer() }
     DisposableEffect(Unit) { onDispose { clip.stop() } }
-    LaunchedEffect(Unit) { vm.refreshModels(); if (!vm.state.value.modelsReady) vm.refreshRepo() }
-    val impPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> vm.importRecordings(uris) }
+    LaunchedEffect(Unit) { vm.refreshModels() }
+    var recList by remember { mutableStateOf<List<File>?>(null) }
+    val impPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) { recList = null; vm.importRecordings(uris) }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             vm.pickAudio(uri)
         }
     }
-    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.importModelFiles(it) }
     val perm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) vm.startRecording() else Toast.makeText(ctx, tr("没有麦克风权限，无法录音"), Toast.LENGTH_LONG).show()
     }
-    var recList by remember { mutableStateOf<List<File>?>(null) }
     var resList by remember { mutableStateOf<List<File>?>(null) }
     var expOpen by remember { mutableStateOf<File?>(null) }
-    var delFileOpen by remember { mutableStateOf(false) }
     val wave by vm.srcWave.collectAsState()
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 24.dp)) {
-        // ---- 模型 ----
-        SmallTitle(tr("句级模型"))
-        Card(Modifier.fillMaxWidth().padding(Pad2)) {
-            st.modelItems.filterNot { it.name in ModelStore.LIVE_NETG_ALL }.forEach { m ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(m.name + if (m.required) "" else tr("（可选）"), fontSize = 14.sp)
-                        Text(if (m.present) "%.1f MB".format(m.sizeBytes / 1048576.0) else tr("缺失"), fontSize = 12.sp,
-                            color = if (m.present) Dim else Color(0xFFE5484D))
-                    }
-                }
-            }
-            ArrowPreference(title = when { st.loadingEngine -> tr("加载中…"); st.engineLoaded -> tr("取消加载模型"); else -> tr("加载模型") },
-                summary = if (st.engineLoaded) tr("已在内存里，点击释放内存") else if (st.modelsReady) tr("加载一次会一直留在内存") else tr("缺模型，先导入"),
-                onClick = { if (st.engineLoaded) vm.unloadEngine() else if (st.modelsReady && !st.loadingEngine) vm.loadEngine() })
-            ArrowPreference(title = if (st.importing) tr("导入中 {0}/{1}", st.importDone, st.importTotal) else tr("从手机导入模型"),
-                summary = tr("zip 或 .onnx / .bin"), onClick = { if (!st.importing) modelPicker.launch(arrayOf("*/*")) })
-            val delBytes = remember(st.modelItems) { vm.fileModelBytes() }
-            if (delBytes > 0) ArrowPreference(title = tr("删除句级模型"),
-                summary = tr("合成器 + 检索索引，约 {0} MB；实时变声共用的特征/音高模型保留", "%.0f".format(delBytes / 1048576.0)),
-                onClick = { delFileOpen = true })
-            val idxMissing = st.modelItems.any { it.name == ModelStore.INDEX && !it.present }
-            if (!st.modelsReady || idxMissing || st.dlId == "file") {
-                val dl = st.dlId == "file"
-                ArrowPreference(title = if (dl) tr("下载中 {0}%", (st.dlProgress * 100).toInt()) else tr("在线下载句级模型"),
-                    summary = if (dl) st.dlName.ifBlank { tr("准备中…") } else tr("约 75 MB（合成器 + 检索索引），基础文件缺了一起下"),
-                    onClick = { if (st.dlId == null) vm.downloadFileModel() })
-            }
-            if (st.engineLog.isNotBlank()) Text(st.engineLog, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), fontSize = 11.sp, color = Dim)
-        }
-        // 推荐位 model_download：句级/基础模型下载中显示在模型卡片下方，下载结束自动收起
-        if (st.dlId == "file") BeaconSlotCard("model_download", st.liveOn, Modifier.fillMaxWidth().padding(Pad2).padding(top = 12.dp))
-
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = bottom)) {
         // ---- 输入 ----
         SmallTitle(tr("输入"))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
@@ -159,47 +175,37 @@ internal fun FilePage(vm: MainViewModel, st: UiState) {
                         onClick = { clip.toggle(ctx, "rec", st.recFile!!) }, modifier = Modifier.fillMaxWidth())
                 }
             }
-            if (st.recCount > 0) ArrowPreference(title = tr("历史录音"), summary = tr("{0} 条", st.recCount), onClick = { recList = vm.listRecordings() })
-            ArrowPreference(title = tr("导入到历史录音"), summary = tr("用文件选择器选音频，可多选"), onClick = { impPicker.launch(arrayOf("audio/*")) })
         }
 
-        // ---- 参数 ----
-        SmallTitle(tr("参数"))
+        SmallTitle(tr("转换设置"))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            ArrowPreference(title = tr("句级模型"), summary = when {
+                st.dlId == "file" -> tr("下载中 {0}%", (st.dlProgress * 100).toInt())
+                st.loadingEngine -> tr("加载中…")
+                st.engineLoaded || st.modelsReady -> tr("模型已就绪")
+                else -> tr("先导入或下载句级模型")
+            }, onClick = openModels)
             // 第 6 轮：±24 半音、精度 0.1；点数值可直接输入
             var pitchInput by remember { mutableStateOf(false) }
             LabeledSlider(tr("变调"), tr("{0} 半音", fmtSigned(st.pitchShift)), tr("男声转女声一般 +8 ~ +12"), st.pitchShift, -24f..24f, onValueClick = { pitchInput = true }) { vm.setPitch(snapTo(it, 0.1f)) }
             if (pitchInput) NumberInputDialog(tr("变调"), tr("半音"), st.pitchShift, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setPitch(it) }
             if (kotlin.math.abs(st.pitchShift) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 16.dp))
-            SwitchPreference(checked = st.useIndex, onCheckedChange = { vm.setUseIndex(it) }, title = tr("音色检索"),
-                summary = tr("更像目标音色，慢一点；需要检索文件"))
-            if (st.useIndex) LabeledSlider(tr("检索混合比例"), "%.2f".format(st.indexRate), null, st.indexRate, 0f..1f) { vm.setIndexRate(it) }
-            LabeledSlider(tr("无声段保护"), "%.2f".format(st.protect), tr("越小越贴近检索音色，太小静音段易出杂音，默认 0.33"), st.protect, 0f..0.5f) { vm.setProtect(it) }
+            ArrowPreference(title = tr("文件变声参数"), summary = tr("检索、无声段保护与推理线程"), onClick = openParams)
         }
-        // ---- 高级参数（样式同文字转语音页：开关展开，默认关） ----
-        var advOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-        SmallTitle(tr("高级参数"))
-        Card(Modifier.fillMaxWidth().padding(Pad2)) {
-            SwitchPreference(checked = advOpen, onCheckedChange = { advOpen = it }, title = tr("显示高级参数"),
-                summary = tr("说话人 ID / 拼接重叠 / 推理线程，不熟的话保持默认"))
-            if (advOpen) {
-                LabeledSlider(tr("说话人 ID"), "${st.sid}", tr("单人模型保持 0"), st.sid.toFloat(), 0f..108f, 107) { vm.setSid(it.roundToInt()) }
-                LabeledSlider(tr("拼接重叠"), tr("{0} 帧", st.overlap), tr("长音频分块拼接的平滑程度"), st.overlap.toFloat(), 0f..256f, 15) { vm.setOverlap(it.roundToInt()) }
-                LabeledSlider(tr("推理线程"), if (st.threads == 0) tr("自动") else "${st.threads}", tr("本机 {0} 核，0 = 自动；改后需重新加载", Runtime.getRuntime().availableProcessors()),
-                    st.threads.toFloat(), 0f..8f, 7) { vm.setThreads(it.roundToInt()) }
-            }
-        }
-        Text(tr("恢复默认参数"), Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(10.dp))
-            .clickable { vm.resetFileParams() }.padding(vertical = 6.dp, horizontal = 4.dp),
-            fontSize = 14.sp, color = MiuixTheme.colorScheme.primary)
 
         // ---- 转换 ----
         Spacer(Modifier.height(16.dp))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
             Column(Modifier.padding(16.dp)) {
-                TextButton(when { st.recording -> tr("先停止录音"); st.srcLoading != null -> tr("正在读取音频…"); st.busy -> tr("转换中…"); !st.engineLoaded -> tr("请先加载模型"); st.srcName == null -> tr("请先选择音频或录音"); else -> tr("开始变声") },
-                    onClick = { vm.convert() }, enabled = st.srcName != null && st.engineLoaded && !st.busy && !st.recording,
+                TextButton(when {
+                    st.recording -> tr("先停止录音")
+                    st.srcLoading != null -> tr("正在读取音频…")
+                    st.loadingEngine -> tr("加载中…")
+                    st.busy -> tr("转换中…")
+                    else -> tr("开始变声")
+                }, onClick = { clip.stop(); vm.convert() },
+                    enabled = st.srcName != null && (st.modelsReady || st.engineLoaded) && !st.loadingEngine && !st.busy && !st.recording && !st.importing,
                     modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
                 if (st.busy && st.srcLoading == null) {
                     Spacer(Modifier.height(10.dp))
@@ -211,7 +217,6 @@ internal fun FilePage(vm: MainViewModel, st: UiState) {
         }
 
         // ---- 结果 ----
-        var addOpen by remember { mutableStateOf(false) }
         st.resultFile?.let { rf ->
             SmallTitle(tr("结果"))
             Card(Modifier.fillMaxWidth().padding(Pad2)) {
@@ -222,34 +227,6 @@ internal fun FilePage(vm: MainViewModel, st: UiState) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(if (clip.isPlaying("res")) tr("停止") else tr("试听"), onClick = { clip.toggle(ctx, "res", rf) }, modifier = Modifier.weight(1f))
                         TextButton(tr("导出"), onClick = { expOpen = rf }, modifier = Modifier.weight(1f))
-                        TextButton(tr("加入音效包"), onClick = { addOpen = true }, modifier = Modifier.weight(1f))
-                        TextButton(if (st.speakerMode) tr("设为待发送") else tr("送麦"), onClick = { clip.stop(); vm.sendOrArm(rf) }, modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.textButtonColorsPrimary())
-                    }
-                    if (st.speakerMode) Text(tr("未授权 Shizuku：设为待发送后，在变声页用悬浮球外放"), fontSize = 11.sp, color = Dim, modifier = Modifier.padding(top = 6.dp))
-                    if (addOpen) {
-                        val groups = remember { vm.fxGroups() }
-                        var g by remember { mutableStateOf(groups.firstOrNull { it != com.taocrypt.micmask.SoundBoard.PACK_FX } ?: tr("我的音效")) }
-                        var nm by remember(rf) { mutableStateOf(rf.nameWithoutExtension.substringBefore("_micmask_").take(40)) }
-                        WindowDialog(show = true, title = tr("加入音效包"), onDismissRequest = { addOpen = false }) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                if (groups.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    groups.forEach { x ->
-                                        val label = if (x == com.taocrypt.micmask.SoundBoard.PACK_FX) tr("预设音效") else x
-                                        TextButton(label, onClick = { g = x }, colors = if (g == x) ButtonDefaults.textButtonColorsPrimary() else ButtonDefaults.textButtonColors())
-                                    }
-                                }
-                                top.yukonga.miuix.kmp.basic.TextField(value = if (g == com.taocrypt.micmask.SoundBoard.PACK_FX) tr("预设音效") else g,
-                                    onValueChange = { g = it.take(40) }, label = tr("分组名（填新名字即新建分组）"), singleLine = true)
-                                top.yukonga.miuix.kmp.basic.TextField(value = nm, onValueChange = { nm = it.take(40) }, label = tr("音效名"), singleLine = true)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TextButton(tr("取消"), onClick = { addOpen = false }, modifier = Modifier.weight(1f))
-                                    TextButton(tr("加入"), onClick = {
-                                        vm.addFileToGroup(rf, if (g == tr("预设音效")) com.taocrypt.micmask.SoundBoard.PACK_FX else g, nm); addOpen = false
-                                    }, enabled = g.isNotBlank(), modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -259,18 +236,10 @@ internal fun FilePage(vm: MainViewModel, st: UiState) {
         if (st.fileVcStarted || st.resultFile != null) BeaconSlotCard("file_result", st.liveOn, Modifier.fillMaxWidth().padding(Pad2).padding(top = 12.dp))
 
         val resCount = remember(st.resultFile, resList) { vm.listResults().size }
-        if (resCount > 0) Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 12.dp)) {
-            ArrowPreference(title = tr("历史结果"), summary = tr("{0} 条，保留最近 {1} 条", resCount, MainViewModel.MAX_RESULTS), onClick = { resList = vm.listResults() })
-        }
-    }
-
-    if (delFileOpen) {
-        WindowDialog(show = true, title = tr("删除句级模型"), summary = tr("删除后文件变声不可用，需要时可重新在线下载或导入。"), onDismissRequest = { delFileOpen = false }) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(tr("取消"), onClick = { delFileOpen = false }, modifier = Modifier.weight(1f))
-                TextButton(tr("删除"), onClick = { clip.stop(); vm.deleteFileModels(); delFileOpen = false }, modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.textButtonColorsPrimary())
-            }
+        SmallTitle(tr("历史记录"))
+        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            ArrowPreference(title = tr("历史录音"), summary = tr("{0} 条", st.recCount), onClick = { recList = vm.listRecordings() })
+            if (resCount > 0) ArrowPreference(title = tr("历史结果"), summary = tr("{0} 条，保留最近 {1} 条", resCount, MainViewModel.MAX_RESULTS), onClick = { resList = vm.listResults() })
         }
     }
 
@@ -337,7 +306,7 @@ internal fun FilePage(vm: MainViewModel, st: UiState) {
                         Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp))
                             .background(if (on) MiuixTheme.colorScheme.primary.copy(alpha = 0.12f) else MiuixTheme.colorScheme.secondaryContainer)
                             .combinedClickable(
-                                onClick = { if (picking) sel = if (on) sel - f else sel + f else { vm.useRecordingAsInput(f); recList = null } },
+                                onClick = { if (picking) sel = if (on) sel - f else sel + f else if (!st.busy && !st.recording) { vm.useRecordingAsInput(f); recList = null } },
                                 onLongClick = { picking = true; sel = sel + f })
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -363,9 +332,93 @@ internal fun FilePage(vm: MainViewModel, st: UiState) {
                     TextButton(tr("取消多选"), onClick = { picking = false; sel = emptySet() }, modifier = Modifier.fillMaxWidth())
                 } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(tr("多选删除"), enabled = list.isNotEmpty(), onClick = { picking = true }, modifier = Modifier.weight(1f))
-                    TextButton(tr("关闭"), onClick = { recList = null }, modifier = Modifier.weight(1f))
+                    TextButton(tr("导入音频"), enabled = !st.busy && !st.recording, onClick = { impPicker.launch(arrayOf("audio/*")) },
+                        modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun FileModelsPage(vm: MainViewModel, st: UiState, openRepos: () -> Unit) {
+    val hasRepo = st.repos.any { it.on }
+    LaunchedEffect(hasRepo) { if (hasRepo) vm.refreshRepo() }
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) vm.importModelFiles(uris)
+    }
+    var delFileOpen by remember { mutableStateOf(false) }
+    val idle = !st.busy && !st.recording && !st.loadingEngine && !st.importing
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(top = 8.dp, bottom = 24.dp)) {
+        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            st.modelItems.filterNot { it.name in ModelStore.LIVE_NETG_ALL }.forEach { m ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(m.name + if (m.required) "" else tr("（可选）"), fontSize = 14.sp)
+                        Text(if (m.present) "%.1f MB".format(m.sizeBytes / 1048576.0) else tr("缺失"), fontSize = 12.sp,
+                            color = if (m.present) Dim else Color(0xFFE5484D))
+                    }
+                }
+            }
+            if (st.engineLoaded) ArrowPreference(title = tr("释放模型内存"),
+                summary = tr("下次转换时自动加载"), enabled = idle, onClick = { vm.unloadEngine() })
+            ArrowPreference(title = tr("导入模型"), summary = tr("zip 或 .onnx / .bin"), enabled = idle && st.dlId == null,
+                onClick = { modelPicker.launch(arrayOf("*/*")) })
+            val delBytes = remember(st.modelItems) { vm.fileModelBytes() }
+            if (delBytes > 0) ArrowPreference(title = tr("删除句级模型"),
+                summary = tr("合成器 + 检索索引，约 {0} MB；实时变声共用的特征/音高模型保留", "%.0f".format(delBytes / 1048576.0)),
+                enabled = idle && st.dlId == null, onClick = { delFileOpen = true })
+            val idxMissing = st.modelItems.any { it.name == ModelStore.INDEX && !it.present }
+            if (!st.modelsReady || idxMissing || st.dlId == "file") {
+                val dl = st.dlId == "file"
+                if (dl || hasRepo) {
+                    ArrowPreference(title = if (dl) tr("下载中 {0}%", (st.dlProgress * 100).toInt()) else tr("在线下载句级模型"),
+                        summary = if (dl) st.dlName.ifBlank { tr("准备中…") } else tr("约 75 MB（合成器 + 检索索引），基础文件缺了一起下"),
+                        enabled = idle && st.dlId == null && !st.repoLoading, onClick = { vm.downloadFileModel() })
+                } else {
+                    ArrowPreference(title = tr("仓库管理"), summary = tr("添加或启用仓库以下载句级模型"), onClick = openRepos)
+                }
+            }
+            if (st.loadingEngine && st.engineLog.isNotBlank()) Text(st.engineLog.lineSequence().lastOrNull { it.isNotBlank() }.orEmpty(), Modifier.padding(horizontal = 16.dp, vertical = 8.dp), fontSize = 11.sp, color = Dim)
+        }
+        // 推荐位 model_download：句级/基础模型下载中显示在模型卡片下方，下载结束自动收起
+        if (st.dlId == "file") BeaconSlotCard("model_download", st.liveOn, Modifier.fillMaxWidth().padding(Pad2).padding(top = 12.dp))
+
+    }
+    if (delFileOpen) {
+        WindowDialog(show = true, title = tr("删除句级模型"), summary = tr("删除后文件变声不可用，需要时可重新在线下载或导入。"), onDismissRequest = { delFileOpen = false }) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(tr("取消"), onClick = { delFileOpen = false }, modifier = Modifier.weight(1f))
+                TextButton(tr("删除"), onClick = { vm.deleteFileModels(); delFileOpen = false }, modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.textButtonColorsPrimary())
+            }
+        }
+    }
+
+}
+
+@Composable
+internal fun FileParamsPage(vm: MainViewModel, st: UiState) {
+    val editable = !st.busy && !st.loadingEngine
+    val hasIndex = st.modelItems.any { it.name == ModelStore.INDEX && it.present }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 24.dp)) {
+        Spacer(Modifier.height(8.dp))
+        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            SwitchPreference(checked = st.useIndex, enabled = editable && hasIndex, onCheckedChange = vm::setUseIndex, title = tr("音色检索"),
+                summary = if (hasIndex) tr("更像目标音色，慢一点；需要检索文件") else tr("当前句级模型没有检索文件"))
+            if (hasIndex && st.useIndex) {
+                LabeledSlider(tr("检索混合比例"), "%.2f".format(st.indexRate), null, st.indexRate, 0f..1f, enabled = editable, onChange = vm::setIndexRate)
+                if (st.indexRate > 0f) LabeledSlider(tr("无声段保护"), "%.2f".format(st.protect), tr("越小越贴近检索音色，太小静音段易出杂音，默认 0.33"),
+                    st.protect, 0f..0.5f, enabled = editable, onChange = vm::setProtect)
+            }
+        }
+        SmallTitle(tr("合成与性能"))
+        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            LabeledSlider(tr("说话人 ID"), "${st.sid}", tr("单人模型保持 0"), st.sid.toFloat(), 0f..108f, 107, enabled = editable) { vm.setSid(it.roundToInt()) }
+            LabeledSlider(tr("拼接重叠"), tr("{0} 帧", st.overlap), tr("长音频分块拼接的平滑程度"), st.overlap.toFloat(), 0f..256f, 15, enabled = editable) { vm.setOverlap(it.roundToInt()) }
+            LabeledSlider(tr("推理线程"), if (st.threads == 0) tr("自动") else "${st.threads}", tr("本机 {0} 核，0 = 自动。修改后在下次转换生效", Runtime.getRuntime().availableProcessors()),
+                st.threads.toFloat(), 0f..8f, 7, enabled = editable) { vm.setThreads(it.roundToInt()) }
+            ArrowPreference(title = tr("恢复默认参数"), enabled = editable, onClick = { vm.resetFileParams() })
         }
     }
 }
