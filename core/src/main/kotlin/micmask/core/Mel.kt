@@ -108,12 +108,13 @@ object Mel {
 
     /** One feature worker. Treat the returned matrix as read-only. */
     class Sliding {
+        private val fft = Fft.RealSpectrum(N_FFT)
         private var input = FloatArray(0)
         private var spectrum: Array<FloatArray>? = null
 
         fun logMel(x: FloatArray, advance: Int): Array<FloatArray> {
             val shared = matchingInteriorFrames(input, x, advance, HOP, N_FFT / 2, N_FFT / 2 - 1)
-            val next = calculate(x, spectrum, shared, advance / HOP)
+            val next = calculate(x, fft, spectrum, shared, advance / HOP)
             if (input.size != x.size) input = FloatArray(x.size)
             x.copyInto(input)
             spectrum = next
@@ -122,9 +123,10 @@ object Mel {
     }
 
     /** 返回 (N_MELS, nFrames) 的 log-mel 谱 */
-    fun logMel(x16k: FloatArray): Array<FloatArray> = calculate(x16k, null, IntRange.EMPTY, 0)
+    fun logMel(x16k: FloatArray): Array<FloatArray> = calculate(x16k, Fft.RealSpectrum(N_FFT), null, IntRange.EMPTY, 0)
 
-    private fun calculate(x16k: FloatArray, previous: Array<FloatArray>?, shared: IntRange, shift: Int): Array<FloatArray> {
+    private fun calculate(x16k: FloatArray, fft: Fft.RealSpectrum, previous: Array<FloatArray>?,
+                          shared: IntRange, shift: Int): Array<FloatArray> {
         val pad = N_FFT / 2
         val padded = reflectPad(x16k, pad)
         val nFrames = 1 + x16k.size / HOP
@@ -135,20 +137,18 @@ object Mel {
             for (m in out.indices) previous[m].copyInto(out[m], shared.first, shared.first + shift, shared.last + shift + 1)
         }
         val window = hann
-        val re = DoubleArray(N_FFT)
-        val im = DoubleArray(N_FFT)
+        val logClamp = ln(CLAMP.toDouble()).toFloat()
 
         for (t in 0 until nFrames) {
             if (t in shared) continue
             val base = t * HOP
-            for (i in 0 until N_FFT) re[i] = padded[base + i] * window[i]
-            Fft.rfftMagnitudeInPlace(re, im)
+            val magnitude = fft.magnitudes { i -> padded[base + i] * window[i] }
             for (m in 0 until N_MELS) {
                 val row = fb.weights[m]
-                if (row.isEmpty()) { out[m][t] = ln(CLAMP.toDouble()).toFloat(); continue }
+                if (row.isEmpty()) { out[m][t] = logClamp; continue }
                 val s = fb.start[m]
                 var acc = 0.0
-                for (k in row.indices) acc += row[k] * re[s + k]
+                for (k in row.indices) acc += row[k] * magnitude[s + k]
                 val v = acc.toFloat()
                 out[m][t] = ln(max(v, CLAMP).toDouble()).toFloat()
             }

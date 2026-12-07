@@ -664,6 +664,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
     private val overlap = RvcOverlap(XF_FR * UPP, SR / 200)
     private val decimator = LiveDecimator()
     private val streamMel = Mel.Sliding()
+    private val streamFcpeMel by lazy(LazyThreadSafetyMode.NONE) { FcpeMel.Sliding() }
 
     /** 选择缓存键：模型文件 + 系统指纹 + ORT 版本 + CPU 拓扑 + 设置。v4 起不含 versionCode（升级 App 不再重测；改选择口径时手动改 v 号） */
     private fun pickKey() = (NETG_FILES + listOf(ModelStore.HUBERT, ModelStore.RMVPE, ModelStore.LIVE_INDEX)).joinToString(",") { n ->
@@ -2303,7 +2304,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
     /** 音高：按当前音高会话走 RMVPE 或 FCPE，输出同为 100 帧/秒的 f0（Hz，0 = 清音），1.02 s 窗口 103 帧 */
     private fun runF0(x16: FloatArray, advance: Int = 0): FloatArray {
         val p = f0!!
-        return if (p.kind == 1) runFcpe(p.s, x16) else runRmvpe(p.s, x16, advance)
+        return if (p.kind == 1) runFcpe(p.s, x16, advance) else runRmvpe(p.s, x16, advance)
     }
 
     /** 加载音高会话：要 FCPE 但文件缺失或加载失败时退回 RMVPE 并记警告 */
@@ -2359,8 +2360,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
     }
 
     /** FCPE：Slaney log-mel [1,T,128] → salience [1,T,360] → local_argmax（阈值 0.006） */
-    private fun runFcpe(s: OrtSession, x16: FloatArray): FloatArray {
-        val mel = FcpeMel.logMel(x16)
+    private fun runFcpe(s: OrtSession, x16: FloatArray, advance: Int): FloatArray {
+        val mel = if (advance > 0) streamFcpeMel.logMel(x16, advance) else FcpeMel.logMel(x16)
         val t = FcpeMel.frames(x16.size)
         OnnxTensor.createTensor(env, RvcFeatureInput.fill(mel), longArrayOf(1, t.toLong(), FcpeMel.N_MELS.toLong())).use { tin ->
             s.run(mapOf(s.inputInfo.keys.first() to tin)).use { res ->

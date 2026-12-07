@@ -6,7 +6,6 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
-import kotlin.math.sqrt
 
 /**
  * FCPE（torchfcpe 0.0.4 自带 fcpe_c_v001，MIT，© 2023 CN_ChiTu）的 log-mel 前端。
@@ -23,6 +22,7 @@ object FcpeMel {
     const val HOP = 160
     const val N_MELS = 128
     private const val BINS = N_FFT / 2 + 1
+    private const val LEFT_PAD = (N_FFT - HOP) / 2
     private const val CLAMP = 1e-5
 
     fun frames(n: Int) = n / HOP + 1
@@ -69,34 +69,56 @@ object FcpeMel {
         return k
     }
 
-    /** 16 kHz 单声道 → log-mel，按 [T][128] 展平（T = [frames]） */
-    fun logMel(x: FloatArray): FloatArray {
+    /** 复用连续窗口中读到相同原始样本的频谱帧。反射边界和末尾补帧随窗口重新计算。 */
+    class Sliding {
+        private val fft = Fft.RealSpectrum(N_FFT)
+        private var input = FloatArray(0)
+        private var spectrum = FloatArray(0)
+
+        fun logMel(x: FloatArray, advance: Int): FloatArray {
+            val shared = matchingInteriorFrames(input, x, advance, HOP, LEFT_PAD, N_FFT - LEFT_PAD - 1)
+            val next = calculate(x, fft, spectrum, shared, advance / HOP)
+            if (input.size != x.size) input = FloatArray(x.size)
+            x.copyInto(input)
+            spectrum = next
+            return next
+        }
+    }
+
+    /** 16 kHz 单声道 → log-mel，按 [T][128] 展平（T = [frames]）。返回的数组供读取。 */
+    fun logMel(x: FloatArray): FloatArray = calculate(x, Fft.RealSpectrum(N_FFT), null, IntRange.EMPTY, 0)
+
+    private fun calculate(x: FloatArray, fft: Fft.RealSpectrum, previous: FloatArray?,
+                          shared: IntRange, shift: Int): FloatArray {
         val n = x.size
         require(n > 1) { "音频太短" }
-        val pl = (N_FFT - HOP) / 2
-        val pr = max((N_FFT - HOP + 1) / 2, N_FFT - n - pl)
+        val pr = max((N_FFT - HOP + 1) / 2, N_FFT - n - LEFT_PAD)
         val refl = pr < n
-        val len = n + pl + pr
+        val len = n + LEFT_PAD + pr
         val nf = 1 + (len - N_FFT) / HOP
         val t = frames(n)
         val out = FloatArray(t * N_MELS)
-        val re = DoubleArray(N_FFT); val im = DoubleArray(N_FFT)
+        if (previous != null && !shared.isEmpty()) {
+            previous.copyInto(out, shared.first * N_MELS, (shared.first + shift) * N_MELS, (shared.last + shift + 1) * N_MELS)
+        }
         val f = fb
+        val window = hann
+        val logClamp = ln(CLAMP).toFloat()
         for (fr in 0 until min(nf, t)) {
-            val base = fr * HOP - pl
-            for (i in 0 until N_FFT) {
+            if (fr in shared) continue
+            val base = fr * HOP - LEFT_PAD
+            val magnitude = fft.magnitudes(1e-9) { i ->
                 val j = base + i
                 val s = if (j in 0 until n) x[j].toDouble() else if (refl) x[reflect(j, n)].toDouble() else 0.0
-                re[i] = s * hann[i]; im[i] = 0.0
+                s * window[i]
             }
-            Fft.fft(re, im)
             val o = fr * N_MELS
             for (m in 0 until N_MELS) {
                 val row = f.weights[m]
-                if (row.isEmpty()) { out[o + m] = ln(CLAMP).toFloat(); continue }
+                if (row.isEmpty()) { out[o + m] = logClamp; continue }
                 val s0 = f.start[m]
                 var acc = 0.0
-                for (k in row.indices) { val b = s0 + k; acc += row[k] * sqrt(re[b] * re[b] + im[b] * im[b] + 1e-9) }
+                for (k in row.indices) acc += row[k] * magnitude[s0 + k]
                 out[o + m] = ln(max(acc, CLAMP)).toFloat()
             }
         }
