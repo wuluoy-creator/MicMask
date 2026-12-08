@@ -22,6 +22,8 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 
+enum class FileVoiceMode { DIRECT, SONG, DRY_VOCAL }
+
 data class UiState(
     val modelDir: String = "",
     val modelItems: List<ModelStore.Item> = emptyList(),
@@ -37,6 +39,7 @@ data class UiState(
     val loadingEngine: Boolean = false,
     val engineLog: String = "",
 
+    val fileMode: FileVoiceMode = FileVoiceMode.DIRECT,
     val srcName: String? = null,
     val srcInfo: String? = null,
 
@@ -222,6 +225,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private var engine: VcEngine? = null
     private var fileEngineSettings: Pair<Boolean, Int>? = null
+    internal val cover = CoverProject(ctx, viewModelScope,
+        blocked = { rendering ->
+            _state.value.let { it.busy || it.recording || it.loadingEngine || (rendering && it.importing) }
+        },
+        releaseFileEngine = {
+            val previous = engine
+            if (previous != null) {
+                engine = null
+                fileEngineSettings = null
+                _state.value = _state.value.copy(engineLoaded = false, engineLog = "")
+                withContext(Dispatchers.IO) { previous.close() }
+            }
+        }, toast = ::toast, share = ::shareResult)
+    // 源文件供文件变声两条链路复用，分轨不能使用已下混的 pending16k。
     private var pendingSrc: Uri? = null
     private var pending16k: FloatArray? = null
         set(v) { field = v; _srcWave.value = v?.let { AudioIo.waveOf(it) } }
@@ -2610,7 +2627,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startRecording() {
         val s = _state.value
-        if (s.recording) return
+        if (s.recording || cover.busy) return
         if (!hasMicPermission()) {
             _state.value = s.copy(error = tr("需要麦克风权限才能录音"))
             return
@@ -2629,7 +2646,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         pending16k = r.samples16k
-        pendingSrc = null
+        val uri = Uri.fromFile(r.file)
+        pendingSrc = uri
+        cover.clearSource()
         val desc = buildString {
             append(tr("录音 %.1f 秒 · %d Hz · 已重采样到 16 kHz").format(r.seconds, r.originRate))
             if (r.clipped) append(tr(" · 峰值偏大，可能削波"))
@@ -2651,6 +2670,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 else -> tr("录音完成，已作为变声输入")
             },
         )
+        if (s.fileMode != FileVoiceMode.DIRECT) cover.pick(uri)
     }
 
     fun cancelRecording() {
@@ -2660,6 +2680,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 把之前录的某一条回放素材设为变声输入（不进录音器，直接读 wav） */
     fun useRecordingAsInput(f: File) {
+        if (_state.value.fileMode != FileVoiceMode.DIRECT) {
+            pickAudio(Uri.fromFile(f))
+            return
+        }
         _state.value = _state.value.copy(busy = true, stage = tr("读取录音"), progress = 0.05f, error = null)
         viewModelScope.launch(Dispatchers.Default) {
             try {
@@ -2668,7 +2692,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 else micmask.core.Resampler.convert(raw.samples, raw.sampleRate, AudioIo.TARGET_SR)
                 AudioIo.preprocess16k(mono16k)
                 pending16k = mono16k
-                pendingSrc = null
+                pendingSrc = Uri.fromFile(f)
+                cover.clearSource()
                 _state.value = _state.value.copy(
                     busy = false,
                     srcName = f.name,
@@ -2825,7 +2850,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (models.isNotEmpty()) importModelFiles(models)
         val modelPage = if (models.isNotEmpty()) "voices" else null
         if (audio.isEmpty()) return modelPage
-        if (_state.value.busy || _state.value.recording) {
+        if (_state.value.busy || _state.value.recording || cover.busy) {
             toast(tr("请先完成当前录音或转换，再分享音频"))
             return modelPage
         }
@@ -2842,14 +2867,40 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         } ?: false
     }.getOrDefault(false)
 
+    fun setFileVoiceMode(mode: FileVoiceMode) {
+        val s = _state.value
+        if (s.fileMode == mode || s.busy || s.recording || s.importing || s.loadingEngine || cover.busy) return
+        _state.value = s.copy(fileMode = mode, error = null)
+        if (mode == FileVoiceMode.DIRECT) {
+            if (pending16k == null) pendingSrc?.let { decodeFileInput(it, s.srcName.orEmpty(), newSource = false) }
+        } else {
+            cover.setMode(separate = mode == FileVoiceMode.SONG)
+            if (cover.state.value.source == null) pendingSrc?.let { cover.pick(it) }
+        }
+    }
+
     fun pickAudio(uri: Uri) {
+        val s = _state.value
+        if (s.busy || s.recording || cover.busy) return
         val nm = runCatching { AudioIo.displayName(ctx, uri) }.getOrNull() ?: uri.lastPathSegment ?: ""
         if (isSilk(uri)) {
             L.w("选中的是 SILK 语音（QQ/微信），系统无法解码：$nm")
             _state.value = _state.value.copy(error = tr("这是 QQ/微信的 SILK 语音，手机系统解不开。请先用 SILK 转换工具转成 mp3/wav 再导入，或直接用录音/实时变声。"))
             return
         }
-        _state.value = _state.value.copy(busy = true, stage = tr("解码音频"), progress = 0.02f, error = null, resultFile = null, fileVcStarted = false, srcLoading = nm)
+        if (s.fileMode == FileVoiceMode.DIRECT) {
+            decodeFileInput(uri, nm, newSource = true)
+        } else {
+            cover.pick(uri) { name ->
+                pendingSrc = uri
+                pending16k = null
+                _state.value = _state.value.copy(srcName = name, srcInfo = null, resultFile = null, fileVcStarted = false)
+            }
+        }
+    }
+
+    private fun decodeFileInput(uri: Uri, name: String, newSource: Boolean) {
+        _state.value = _state.value.copy(busy = true, stage = tr("解码音频"), progress = 0.02f, error = null, srcLoading = name)
         viewModelScope.launch(Dispatchers.Default) {
             try {
                 // 解码前先看时长：整段转换内存随时长线性涨，超长直接拦下，不白等解码
@@ -2861,13 +2912,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 val d = AudioIo.decodeTo16k(ctx, uri)
+                if (newSource) cover.clearSource()
                 pendingSrc = uri
                 pending16k = d.samples
                 val sec = d.samples.size / 16000f
                 L.i("解码完成 ${d.sourceName} 原始 ${d.originRate}Hz -> 16k ${d.samples.size} 点 (%.2f 秒)".format(sec))
                 _state.value = _state.value.copy(
                     busy = false, srcLoading = null,
-                    srcName = d.sourceName,
+                    resultFile = null, fileVcStarted = false, srcName = d.sourceName,
                     srcInfo = tr("原始 {0} Hz · %.1f 秒 · 已重采样到 16 kHz", d.originRate).format(sec),
                 )
             } catch (t: Throwable) {
@@ -2879,15 +2931,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 用一段已经解好的 16k 音频（模拟器/测试注入用） */
     fun setPreparedAudio(name: String, samples16k: FloatArray) {
+        pendingSrc = null
         pending16k = samples16k
+        cover.clearSource()
         _state.value = _state.value.copy(
-            srcName = name,
+            fileMode = FileVoiceMode.DIRECT, srcName = name,
             srcInfo = tr("已注入 16 kHz 音频 · %.1f 秒").format(samples16k.size / 16000f),
             resultFile = null, fileVcStarted = false, error = null,
         )
     }
 
     fun convert() {
+        if (cover.busy) { toast(tr("请先完成翻唱任务")); return }
+        if (_state.value.fileMode != FileVoiceMode.DIRECT) {
+            cover.render(short = false)
+            return
+        }
         val audio = pending16k
         if (audio == null) {
             _state.value = _state.value.copy(error = tr("先选一段音频"))
@@ -3181,6 +3240,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         stopVoicePreview()
         stopClipPlayback()
         threadTune.cancel()
+        cover.close()
         super.onCleared()
         recorder.release()
         engine?.close()

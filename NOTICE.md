@@ -19,6 +19,10 @@ MicMask 由 atri-vc 改造而来，保留其版权与许可声明：
 
 Apache-2.0 全文见 notices/Apache-2.0.txt。ui2/glass 下的组件经 Miuzarte/ScrcpyForAndroid（Apache-2.0）移植而来，源文件头部保留了出处。
 
+### Ultimate Vocal Remover / MDX-Net（MIT）
+
+翻唱按需下载 UVR-MDX-NET Inst HQ 3、UVR-MDX-NET Karaoke 2 和 Reverb HQ By FoxJoy。感谢模型作者 Anjok07、aufr33 和 FoxJoy，以及 MDX-Net 作者 Kuielab 和 Woosung Choi。[上游模型发布](https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models) · [上游许可说明](https://github.com/Anjok07/ultimatevocalremovergui#license)
+
 ### RVC-Fabric（MIT）
 
 实时变声后期处理（噪声门、压缩器、五段均衡器及预设、后期增益与软限幅）移植自 RVC-Fabric 1.9.3 的 `tools/dsp_fx.py`。[上游源码](https://github.com/Turing-Mirror/RVC-Fabric/blob/33da110/tools/dsp_fx.py)

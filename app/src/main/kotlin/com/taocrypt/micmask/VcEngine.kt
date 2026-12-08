@@ -2,6 +2,9 @@ package com.taocrypt.micmask
 
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
+import micmask.core.CoverVocoder
+import org.json.JSONObject
 import micmask.core.FaissIvfIndex
 import micmask.core.RvcConfig
 import micmask.core.RvcPipeline
@@ -22,6 +25,7 @@ class VcEngine(
     private val modelDirs: List<File>,
     private val hubertFile: File,
     private val rmvpeFile: File,
+    private val selectedVoice: Pair<File, File?>? = null,
 ) {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
@@ -30,8 +34,11 @@ class VcEngine(
     private var rmvpe: OrtSession? = null
     private var index: FaissIvfIndex? = null
     private var pipeline: RvcPipeline? = null
+    private val sessionOptions = mutableListOf<OrtSession.SessionOptions>()
 
     val loaded: Boolean get() = pipeline != null
+    var sampleRate: Int = 40000
+        private set
 
     /** 分阶段耗时（毫秒） */
     fun timings(): Map<String, Long> = pipeline?.timings ?: emptyMap()
@@ -58,7 +65,7 @@ class VcEngine(
         val epName = ep.trim().lowercase()
 
         fun newOpts(profile: Boolean): OrtSession.SessionOptions =
-            OrtSession.SessionOptions().apply {
+            OrtSession.SessionOptions().also { sessionOptions += it }.apply {
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                 if (threads > 0) setIntraOpNumThreads(threads)
                 setInterOpNumThreads(1)
@@ -102,19 +109,23 @@ class VcEngine(
         L.i("load rmvpe: ${fRmvpe.absolutePath} (${fRmvpe.length() / 1048576} MB)")
         rmvpe = env.createSession(fRmvpe.absolutePath, opts)
 
-        val fNetG = need(ModelStore.NET_G)
+        val fNetG = selectedVoice?.first ?: need(ModelStore.NET_G)
         onLog(tr("加载 net_g ..."))
         L.i("load net_g: ${fNetG.absolutePath} (${fNetG.length() / 1048576} MB)")
         netG = env.createSession(fNetG.absolutePath, netGOpts)
 
+        val cover = selectedVoice?.let { coverVocoder(netG!!) }
+        if (cover != null) sampleRate = cover.sampleRate
         if (withIndex) {
-            val idxFile = modelDirs.asSequence().map { File(it, ModelStore.INDEX) }
+            val idxFile = if (selectedVoice != null) selectedVoice.second else modelDirs.asSequence().map { File(it, ModelStore.INDEX) }
                 .firstOrNull { it.exists() && it.length() > 1024 }
             if (idxFile != null) {
                 onLog(tr("加载检索索引 ..."))
                 L.i("load index: ${idxFile.absolutePath}")
                 try {
-                    index = FaissIvfIndex.load(idxFile)
+                    index = FaissIvfIndex.load(idxFile).also {
+                        if (cover != null) require(it.d == cover.features) { "Incompatible RVC index" }
+                    }
                 } catch (t: Throwable) {
                     L.e("index 加载失败，退化为不使用检索", t)
                     onLog(tr("索引加载失败，已跳过"))
@@ -125,9 +136,29 @@ class VcEngine(
             }
         }
 
-        pipeline = RvcPipeline(env, netG!!, hubert!!, rmvpe!!, index) { st, pc -> prog(st, pc) }
+        pipeline = RvcPipeline(env, netG!!, hubert!!, rmvpe!!, index, cover) { st, pc -> prog(st, pc) }
         L.i("engine ready in ${System.currentTimeMillis() - t0} ms (index=${index != null})")
         onLog(tr("模型就绪"))
+    }
+
+    private fun coverVocoder(session: OrtSession): CoverVocoder {
+        val compat = "feats" in session.inputNames
+        val metadata = JSONObject(session.metadata.customMetadata[if (compat) "metadata" else "micmask"] ?: "{}")
+        val input = session.inputInfo[if (compat) "feats" else "phone"]?.info as? TensorInfo
+        val features = metadata.optInt("embChannels", input?.shape?.lastOrNull()?.toInt() ?: 0)
+        require(features == 256 || features == 768) { tr("音色特征维度不受支持") }
+        if (compat) {
+            val rate = metadata.optInt("samplingRate", 40000)
+            require(rate in 16000..48000 && rate % 100 == 0) { tr("音色采样率不受支持") }
+            return CoverVocoder(rate, features)
+        }
+        val rate = metadata.optInt("srOut", 48000)
+        require(rate in 16000..48000 && rate % 100 == 0) { tr("音色采样率不受支持") }
+        val output = session.outputInfo.values.first().info as TensorInfo
+        val frames = metadata.optInt("outFrames", (output.shape.last() / (rate / 100)).toInt())
+        val window = input?.shape?.getOrNull(1)?.toInt() ?: 0
+        require(frames in 2..window) { tr("无法识别音色的输出长度") }
+        return CoverVocoder(rate, features, frames)
     }
 
     /**
@@ -226,5 +257,7 @@ class VcEngine(
         try { hubert?.close() } catch (_: Exception) {}
         try { rmvpe?.close() } catch (_: Exception) {}
         netG = null; hubert = null; rmvpe = null; pipeline = null
+        sessionOptions.forEach { it.close() }
+        sessionOptions.clear()
     }
 }

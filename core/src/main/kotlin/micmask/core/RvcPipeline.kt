@@ -10,6 +10,9 @@ import java.util.Random
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
+/** Installed MicMask streaming models emit the last part of their window. w-okada models emit it all. */
+data class CoverVocoder(val sampleRate: Int, val features: Int, val outputFrames: Int? = null)
+
 data class RvcConfig(
     /** 输出采样率。net_g 固定输出 40k，如需其它采样率由上层再重采样 */
     val outSampleRate: Int = 40000,
@@ -29,6 +32,7 @@ data class RvcConfig(
     val seed: Long = 1234L,
     /** 记录中间产物（逐级对齐验证用），正式运行请关掉 */
     val captureDebug: Boolean = false,
+    val singing: Boolean = false,
 )
 
 /**
@@ -48,6 +52,7 @@ class RvcPipeline(
     private val hubert: OrtSession,
     private val rmvpe: OrtSession,
     private val index: FaissIvfIndex?,
+    private val cover: CoverVocoder? = null,
     private val onProgress: (stage: String, pct: Float) -> Unit = { _, _ -> },
 ) {
 
@@ -58,20 +63,21 @@ class RvcPipeline(
 
     /** net_g 的固定块长（帧），来自模型输入的静态维度 */
     val blockFrames: Int by lazy {
-        val info = netG.inputInfo.values.first().info as TensorInfo
-        info.shape[1].toInt()
+        val info = netG.inputInfo.getValue(nPhone).info as TensorInfo
+        if (cover != null && cover.outputFrames == null) 256 else info.shape[1].toInt()
     }
 
     /**
      * net_g 的输入名。⚠️ 不能依赖 inputInfo 这个 Map 的迭代顺序，
      * 必须按名字取；名字不对会让波形整段跑偏（特征却完全对得上）。
      */
-    private val nPhone = pickName(netG, "phone", 0)
-    private val nLens = pickName(netG, "phone_lengths", 1)
+    private val compat = cover != null && cover.outputFrames == null
+    private val nPhone = pickName(netG, if (compat) "feats" else "phone", 0)
+    private val nLens = if (cover == null) pickName(netG, "phone_lengths", 1) else "p_len"
     private val nPitch = pickName(netG, "pitch", 2)
     private val nPitchf = pickName(netG, "pitchf", 3)
-    private val nSid = pickName(netG, "ds", 4)
-    private val nRnd = pickName(netG, "rnd", 5)
+    private val nSid = if (cover == null) pickName(netG, "ds", 4) else "sid"
+    private val nRnd = if (cover == null) pickName(netG, "rnd", 5) else ""
 
     fun resolvedNetGInputs(): Map<String, String> = linkedMapOf(
         "phone" to nPhone,
@@ -143,7 +149,8 @@ class RvcPipeline(
         }
 
         // ---------- 5. f0 -> pitch / pitchf ----------
-        val (pitchAll, pitchfAll) = Rmvpe.f0ToPitch(f0, cfg.pitchShift)
+        val contour = if (cfg.singing) Rmvpe.correctSingingOctaves(f0) else f0
+        val (pitchAll, pitchfAll) = Rmvpe.f0ToPitch(contour, cfg.pitchShift)
         val tf = minOf(cur.size, pitchAll.size)
         val pitch = pitchAll.copyOf(tf)
         val pitchf = pitchfAll.copyOf(tf)
@@ -169,7 +176,8 @@ class RvcPipeline(
         // ---------- 7. net_g 分块推理 ----------
         onProgress("合成波形", 0.6f)
         t = System.nanoTime()
-        val out = runNetG(finalFeats, pitch, pitchf, cfg, tf)
+        val out = if (cover != null) runCoverNetG(finalFeats, pitch, pitchf, cover)
+            else runNetG(finalFeats, pitch, pitchf, cfg, tf)
         timings["netg"] = (System.nanoTime() - t) / 1_000_000
 
         timings["total"] = (System.nanoTime() - tStart) / 1_000_000
@@ -182,8 +190,9 @@ class RvcPipeline(
 
     private fun runHubert(x: FloatArray): Array<FloatArray> {
         val inName = pickName(hubert, "source", 0)
-        val channels = (netG.inputInfo[nPhone]?.info as? TensorInfo)?.shape?.lastOrNull()
+        val channels = cover?.features?.toLong() ?: (netG.inputInfo[nPhone]?.info as? TensorInfo)?.shape?.lastOrNull()
         val head = if (channels == 256L) "feat9" else "feat"
+        if (cover != null) require(head in hubert.outputNames) { "HuBERT: missing $head" }
         val outName = head.takeIf(hubert.outputNames::contains) ?: hubert.outputNames.first()
         OnnxTensor.createTensor(env, FloatBuffer.wrap(x), longArrayOf(1, x.size.toLong())).use { tin ->
             hubert.run(mapOf(inName to tin), setOf(outName)).use { res ->
@@ -216,6 +225,75 @@ class RvcPipeline(
                 if (cap) debug["rmvpe_hidden"] = all.copyOf(frames * d)
                 return Rmvpe.decode(all, frames, d)
             }
+        }
+    }
+
+    private fun runCoverNetG(feats: Array<FloatArray>, pitch: LongArray, pitchf: FloatArray,
+                             voice: CoverVocoder): FloatArray {
+        val frameSize = voice.sampleRate / 100
+        val window = blockFrames
+        val emit = voice.outputFrames ?: (window - 32)
+        require(emit in 2..window && frameSize > 0) { "Invalid RVC window" }
+        val left = if (compat) 16 else window - emit
+        val fade = minOf(5, emit / 2)
+        val output = FloatArray(feats.size * frameSize)
+        val phone = FloatArray(window * voice.features)
+        val coarse = LongArray(window)
+        val fine = FloatArray(window)
+        var start = 0
+        while (start < feats.size) {
+            onProgress("合成波形", 0.6f + 0.38f * start / feats.size)
+            for (i in 0 until window) {
+                val source = start - left + i
+                val offset = i * voice.features
+                if (source in feats.indices) {
+                    feats[source].copyInto(phone, offset)
+                    coarse[i] = pitch[source]
+                    fine[i] = pitchf[source]
+                } else {
+                    phone.fill(0f, offset, offset + voice.features)
+                    coarse[i] = 1L
+                    fine[i] = 0f
+                }
+            }
+            val waveform = runCoverBlock(phone, coarse, fine, voice.features)
+            val crop = if (compat) left * frameSize else 0
+            val end = minOf(start + emit, feats.size)
+            val count = (end - start) * frameSize
+            require(waveform.size >= crop + count) { "RVC output too short" }
+            for (i in 0 until count) {
+                val outIndex = start * frameSize + i
+                val sample = waveform[crop + i]
+                require(sample.isFinite()) { "Invalid RVC output" }
+                val weight = if (start > 0 && i < fade * frameSize) i.toFloat() / (fade * frameSize) else 1f
+                output[outIndex] += (sample - output[outIndex]) * weight
+            }
+            if (end == feats.size) break
+            start += emit - fade
+        }
+        return output
+    }
+
+    private fun runCoverBlock(phone: FloatArray, pitch: LongArray, pitchf: FloatArray, width: Int): FloatArray {
+        val frames = pitch.size.toLong()
+        val shape = longArrayOf(1, frames)
+        val inputs = LinkedHashMap<String, OnnxTensor>()
+        try {
+            inputs[nPhone] = OnnxTensor.createTensor(env, FloatBuffer.wrap(phone), longArrayOf(1, frames, width.toLong()))
+            inputs[nPitch] = OnnxTensor.createTensor(env, LongBuffer.wrap(pitch), shape)
+            inputs[nPitchf] = OnnxTensor.createTensor(env, FloatBuffer.wrap(pitchf), shape)
+            if (compat) {
+                inputs[nLens] = OnnxTensor.createTensor(env, LongBuffer.wrap(longArrayOf(frames)), longArrayOf(1))
+                if (nSid in netG.inputNames) inputs[nSid] = OnnxTensor.createTensor(env, LongBuffer.wrap(longArrayOf(0)), longArrayOf(1))
+            } else if ("ph0" in netG.inputNames) {
+                inputs["ph0"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(floatArrayOf(0f)), longArrayOf(1, 1, 1))
+            }
+            return netG.run(inputs).use { result ->
+                val buffer = (result.get(0) as OnnxTensor).floatBuffer
+                FloatArray(buffer.remaining()).also { buffer.get(it) }
+            }
+        } finally {
+            inputs.values.forEach { it.close() }
         }
     }
 

@@ -365,18 +365,42 @@ object AudioIo {
     }
 
     /** 把 App 内文件复制进系统「音乐/MicMask」，返回显示路径（Android 10 以下返回 null） */
-    fun copyToMusic(ctx: Context, f: File, mime: String): String? {
+    fun copyToMusic(ctx: Context, f: File, mime: String, check: () -> Unit = {}): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        return runCatching {
+        val resolver = ctx.contentResolver
+        var pending: Uri? = null
+        return try {
+            check()
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.DISPLAY_NAME, f.name)
                 put(MediaStore.Audio.Media.MIME_TYPE, mime)
                 put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/MicMask")
                 put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
-            val u = ctx.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            ctx.contentResolver.openOutputStream(u)?.use { o -> f.inputStream().use { it.copyTo(o) } }
+            val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            pending = uri
+            val output = resolver.openOutputStream(uri) ?: return null
+            output.use { out -> f.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    check()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    out.write(buffer, 0, count)
+                }
+            } }
+            check()
+            val published = resolver.update(uri, ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }, null, null)
+            if (published < 1) return null
+            pending = null
             tr("音乐/MicMask/{0}", f.name)
-        }.getOrNull()
+        } catch (cancelled: java.util.concurrent.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } finally {
+            pending?.let { runCatching { resolver.delete(it, null, null) } }
+        }
     }
 }

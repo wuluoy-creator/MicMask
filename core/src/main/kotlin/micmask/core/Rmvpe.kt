@@ -60,6 +60,22 @@ object Rmvpe {
         return if (hz == 10.0) 0f else hz.toFloat()
     }
 
+    /** Only replace an isolated octave jump bracketed by mutually consistent voiced frames. */
+    fun correctSingingOctaves(f0: FloatArray): FloatArray = f0.copyOf().also { corrected ->
+        for (i in 1 until f0.lastIndex) {
+            val before = f0[i - 1]
+            val after = f0[i + 1]
+            if (before <= 0f || after <= 0f || f0[i] <= 0f) continue
+            if (maxOf(before, after) > minOf(before, after) * 1.10f) continue
+            val ratio = f0[i] / ((before + after) * 0.5f)
+            corrected[i] = when (ratio) {
+                in 1.85f..2.15f -> f0[i] * 0.5f
+                in 0.465f..0.54f -> f0[i] * 2f
+                else -> f0[i]
+            }
+        }
+    }
+
     /**
      * f0(Hz) -> pitch(整数 mel 级) / pitchf(float f0)。
      * 对齐 infer/modules/vc/pipeline.py：

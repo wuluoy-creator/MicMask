@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.taocrypt.micmask.FileVoiceMode
 import com.taocrypt.micmask.MainViewModel
 import com.taocrypt.micmask.UiState
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -59,6 +60,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
+import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.window.WindowDialog
 import java.io.File
@@ -68,7 +70,7 @@ private val Pad2 = PaddingValues(horizontal = 12.dp)
 internal val Dim @Composable get() = MiuixTheme.colorScheme.onSurfaceVariantSummary
 
 /** 单实例试听播放器：同时只有一条在响 */
-private class ClipPlayer {
+internal class ClipPlayer {
     var playingKey: String? by mutableStateOf(null)
         private set
     private var mp: MediaPlayer? = null
@@ -90,7 +92,7 @@ private class ClipPlayer {
 
 /** 带标题、数值和说明的滑块 */
 @Composable
-private fun LabeledSlider(title: String, value: String, hint: String?, v: Float, range: ClosedFloatingPointRange<Float>,
+internal fun LabeledSlider(title: String, value: String, hint: String?, v: Float, range: ClosedFloatingPointRange<Float>,
                            steps: Int = 0, enabled: Boolean = true, onValueClick: (() -> Unit)? = null, onChange: (Float) -> Unit) {
     Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -104,8 +106,7 @@ private fun LabeledSlider(title: String, value: String, hint: String?, v: Float,
 }
 
 /**
- * 文件变声（句级，原版功能迁移）：选音频或录音 → 整段 RVC 转换（支持音色检索、无声段保护）→ 试听 / 导出 / 分享。
- * 用的是句级三件套（hubert + rmvpe + net_g），不是实时流式模型。
+ * 文件变声共用音频输入、转换按钮和结果。按处理方式显示句级参数或歌曲控件。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -117,9 +118,18 @@ internal fun FilePage(
     openParams: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val project = vm.cover
+    val cover by project.state.collectAsState()
+    val singing = st.fileMode != FileVoiceMode.DIRECT
+    val busy = st.busy || cover.busy
+    val editable = !busy && !st.recording && !st.importing && !st.loadingEngine
+    val showCoverProgress = singing && (cover.busy || cover.error != null)
     val clip = remember { ClipPlayer() }
     DisposableEffect(Unit) { onDispose { clip.stop() } }
     LaunchedEffect(Unit) { vm.refreshModels() }
+    LaunchedEffect(singing, st.liveVoices, st.liveVoice, cover.busy) {
+        if (singing) project.refreshVoice(st.liveVoices, st.liveVoice)
+    }
     var recList by remember { mutableStateOf<List<File>?>(null) }
     val impPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) { recList = null; vm.importRecordings(uris) }
@@ -127,6 +137,7 @@ internal fun FilePage(
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            clip.stop()
             vm.pickAudio(uri)
         }
     }
@@ -137,113 +148,158 @@ internal fun FilePage(
     var expOpen by remember { mutableStateOf<File?>(null) }
     val wave by vm.srcWave.collectAsState()
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = bottom)) {
-        // ---- 输入 ----
-        SmallTitle(tr("输入"))
-        Card(Modifier.fillMaxWidth().padding(Pad2)) {
-            Column(Modifier.padding(16.dp)) {
-                if (st.srcLoading != null) {
-                    // 读取/解码中：大文件要几秒，在这里显示，不然看起来像没反应
-                    Text(st.srcLoading, fontWeight = FontWeight.Medium, maxLines = 1)
-                    Text(if (st.stage == tr("导入音频")) tr("正在导入到历史录音…") else tr("正在读取并解码，长音频要几秒…"), fontSize = 12.sp, color = Dim)
-                    Spacer(Modifier.height(8.dp))
-                    if (st.stage == tr("导入音频")) LinearProgressIndicator(progress = st.progress) else LinearProgressIndicator()
-                } else {
-                Text(st.srcName ?: tr("未选择"), fontWeight = FontWeight.Medium)
-                Text(st.srcInfo ?: tr("支持 wav / mp3 / m4a / flac / ogg，最长 {0} 分钟，或直接录一段", MainViewModel.MAX_FILE_SEC / 60), fontSize = 12.sp, color = Dim)
-                wave?.takeIf { it.isNotEmpty() && st.srcName != null }?.let { WaveThumb(it) }
-                }
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(if (st.srcName == null) tr("选择音频") else tr("换一个"), onClick = { picker.launch(arrayOf("audio/*")) },
-                        enabled = !st.busy && !st.recording, modifier = Modifier.weight(1f))
-                    TextButton(if (st.recording) tr("停止录音") else tr("录音"), onClick = {
-                        when { st.recording -> vm.stopRecording(); vm.hasMicPermission() -> vm.startRecording()
-                            else -> perm.launch(android.Manifest.permission.RECORD_AUDIO) }
-                    }, enabled = !st.busy, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
-                }
-                if (st.recording) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(tr("录音中 %02d:%02d · %.1f kHz").format(st.recElapsedMs / 60000, st.recElapsedMs / 1000 % 60, st.recSampleRate / 1000f), fontSize = 13.sp)
-                    LevelMeter(st.recLevel)
-                    Text(when { st.recLevel > 0.95f -> tr("音量偏大，可能削波"); st.recLevel < 0.12f -> tr("声音太小，靠近一点"); else -> tr("电平正常") },
-                        fontSize = 12.sp, color = Dim)
-                }
-                if (!st.recording && st.recFile != null) {
-                    Spacer(Modifier.height(6.dp))
-                    TextButton(if (clip.isPlaying("rec")) tr("停止") else tr("试听录音 %.1f 秒").format(st.recSeconds),
-                        onClick = { clip.toggle(ctx, "rec", st.recFile!!) }, modifier = Modifier.fillMaxWidth())
-                }
-            }
-        }
-
-        SmallTitle(tr("转换设置"))
-        Card(Modifier.fillMaxWidth().padding(Pad2)) {
-            ArrowPreference(title = tr("句级模型"), summary = when {
-                st.dlId == "file" -> tr("下载中 {0}%", (st.dlProgress * 100).toInt())
-                st.loadingEngine -> tr("加载中…")
-                st.engineLoaded || st.modelsReady -> tr("模型已就绪")
-                else -> tr("先导入或下载句级模型")
-            }, onClick = openModels)
-            // 第 6 轮：±24 半音、精度 0.1；点数值可直接输入
-            var pitchInput by remember { mutableStateOf(false) }
-            LabeledSlider(tr("变调"), tr("{0} 半音", fmtSigned(st.pitchShift)), tr("男声转女声一般 +8 ~ +12"), st.pitchShift, -24f..24f, onValueClick = { pitchInput = true }) { vm.setPitch(snapTo(it, 0.1f)) }
-            if (pitchInput) NumberInputDialog(tr("变调"), tr("半音"), st.pitchShift, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setPitch(it) }
-            if (kotlin.math.abs(st.pitchShift) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error,
-                modifier = Modifier.padding(horizontal = 16.dp))
-            ArrowPreference(title = tr("文件变声参数"), summary = tr("检索、无声段保护与推理线程"), onClick = openParams)
-        }
-
-        // ---- 转换 ----
-        Spacer(Modifier.height(16.dp))
-        Card(Modifier.fillMaxWidth().padding(Pad2)) {
-            Column(Modifier.padding(16.dp)) {
-                TextButton(when {
-                    st.recording -> tr("先停止录音")
-                    st.srcLoading != null -> tr("正在读取音频…")
-                    st.loadingEngine -> tr("加载中…")
-                    st.busy -> tr("转换中…")
-                    else -> tr("开始变声")
-                }, onClick = { clip.stop(); vm.convert() },
-                    enabled = st.srcName != null && (st.modelsReady || st.engineLoaded) && !st.loadingEngine && !st.busy && !st.recording && !st.importing,
-                    modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
-                if (st.busy && st.srcLoading == null) {
-                    Spacer(Modifier.height(10.dp))
-                    LinearProgressIndicator(progress = st.progress)
-                    Text("${st.stage}  ${(st.progress * 100).roundToInt()}%", fontSize = 12.sp, color = Dim)
-                    if (st.fileVcStarted) TextButton(tr("取消转换"), onClick = { vm.cancelFileVc() }, modifier = Modifier.fillMaxWidth())
-                }
-            }
-        }
-
-        // ---- 结果 ----
-        st.resultFile?.let { rf ->
-            SmallTitle(tr("结果"))
+    Column(Modifier.fillMaxSize()) {
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = if (showCoverProgress) 8.dp else bottom)) {
+            // ---- 输入 ----
+            SmallTitle(tr("输入"))
             Card(Modifier.fillMaxWidth().padding(Pad2)) {
+                WindowDropdownPreference(
+                    items = listOf(tr("直接变声"), tr("原曲分轨换声"), tr("干声换声与混音")),
+                    selectedIndex = st.fileMode.ordinal,
+                    title = tr("处理方式"),
+                    summary = when (st.fileMode) {
+                        FileVoiceMode.DIRECT -> null
+                        FileVoiceMode.SONG -> tr("提取主唱换声，保留原有伴奏和和声")
+                        FileVoiceMode.DRY_VOCAL -> tr("使用已有的主唱干声，可另加伴奏")
+                    },
+                    enabled = editable,
+                    onSelectedIndexChange = { index ->
+                        clip.stop()
+                        vm.setFileVoiceMode(FileVoiceMode.entries[index])
+                    },
+                )
+                val pickLabel = when (st.fileMode) {
+                    FileVoiceMode.DIRECT -> tr("选择音频")
+                    FileVoiceMode.SONG -> tr("选择原曲")
+                    FileVoiceMode.DRY_VOCAL -> tr("选择干声")
+                }
                 Column(Modifier.padding(16.dp)) {
-                    Text(tr("时长 %.1f 秒 · 用时 %.1f 秒").format(st.resultSeconds, st.elapsedMs / 1000.0), fontWeight = FontWeight.Medium)
-                    Text(st.resultDisplay ?: rf.name, fontSize = 11.sp, color = Dim)
+                    if (st.srcLoading != null) {
+                        // 读取/解码中：大文件要几秒，在这里显示，不然看起来像没反应
+                        Text(st.srcLoading, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Text(if (st.stage == tr("导入音频")) tr("正在导入到历史录音…") else tr("正在读取并解码，长音频要几秒…"), fontSize = 12.sp, color = Dim)
+                        Spacer(Modifier.height(8.dp))
+                        if (st.stage == tr("导入音频")) LinearProgressIndicator(progress = st.progress) else LinearProgressIndicator()
+                    } else {
+                        Text(st.srcName ?: tr("未选择"), fontWeight = FontWeight.Medium)
+                        if (!singing || st.srcName == null) {
+                            Text(st.srcInfo ?: tr("支持 wav / mp3 / m4a / flac / ogg，最长 {0} 分钟，或直接录一段", MainViewModel.MAX_FILE_SEC / 60), fontSize = 12.sp, color = Dim)
+                        }
+                        if (!singing) wave?.takeIf { it.isNotEmpty() && st.srcName != null }?.let { WaveThumb(it) }
+                    }
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(if (clip.isPlaying("res")) tr("停止") else tr("试听"), onClick = { clip.toggle(ctx, "res", rf) }, modifier = Modifier.weight(1f))
-                        TextButton(tr("导出"), onClick = { expOpen = rf }, modifier = Modifier.weight(1f))
+                        TextButton(if (st.srcName == null) pickLabel else tr("换一个"), onClick = { picker.launch(arrayOf("audio/*")) },
+                            enabled = editable, modifier = Modifier.weight(1f))
+                        TextButton(if (st.recording) tr("停止录音") else tr("录音"), onClick = {
+                            clip.stop()
+                            when { st.recording -> vm.stopRecording(); vm.hasMicPermission() -> vm.startRecording()
+                                else -> perm.launch(android.Manifest.permission.RECORD_AUDIO) }
+                        }, enabled = st.recording || editable, modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
+                    }
+                    if (st.recording) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(tr("录音中 %02d:%02d · %.1f kHz").format(st.recElapsedMs / 60000, st.recElapsedMs / 1000 % 60, st.recSampleRate / 1000f), fontSize = 13.sp)
+                        LevelMeter(st.recLevel)
+                        Text(when { st.recLevel > 0.95f -> tr("音量偏大，可能削波"); st.recLevel < 0.12f -> tr("声音太小，靠近一点"); else -> tr("电平正常") },
+                            fontSize = 12.sp, color = Dim)
+                    }
+                    if (!st.recording && st.recFile != null) {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(if (clip.isPlaying("rec")) tr("停止") else tr("试听录音 %.1f 秒").format(st.recSeconds),
+                            onClick = { clip.toggle(ctx, "rec", st.recFile!!) }, modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                if (singing) CoverInputOptions(project, cover, editable, clip)
+            }
+
+            if (singing) {
+                CoverControls(project, cover, st, editable, clip)
+            } else {
+                SmallTitle(tr("转换设置"))
+                Card(Modifier.fillMaxWidth().padding(Pad2)) {
+                    ArrowPreference(title = tr("句级模型"), summary = when {
+                        st.dlId == "file" -> tr("下载中 {0}%", (st.dlProgress * 100).toInt())
+                        st.loadingEngine -> tr("加载中…")
+                        st.engineLoaded || st.modelsReady -> tr("模型已就绪")
+                        else -> tr("先导入或下载句级模型")
+                    }, onClick = openModels)
+                    // 第 6 轮：±24 半音、精度 0.1；点数值可直接输入
+                    var pitchInput by remember { mutableStateOf(false) }
+                    LabeledSlider(tr("变调"), tr("{0} 半音", fmtSigned(st.pitchShift)), tr("男声转女声一般 +8 ~ +12"), st.pitchShift, -24f..24f, onValueClick = { pitchInput = true }) { vm.setPitch(snapTo(it, 0.1f)) }
+                    if (pitchInput) NumberInputDialog(tr("变调"), tr("半音"), st.pitchShift, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setPitch(it) }
+                    if (kotlin.math.abs(st.pitchShift) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(title = tr("文件变声参数"), summary = tr("检索、无声段保护与推理线程"), onClick = openParams)
+                }
+            }
+
+            // ---- 转换 ----
+            Spacer(Modifier.height(16.dp))
+            Card(Modifier.fillMaxWidth().padding(Pad2)) {
+                Column(Modifier.padding(16.dp)) {
+                    TextButton(when {
+                        st.recording -> tr("先停止录音")
+                        st.srcLoading != null -> tr("正在读取音频…")
+                        st.loadingEngine -> tr("加载中…")
+                        cover.busy -> cover.stage
+                        st.busy -> tr("转换中…")
+                        singing && cover.canRemix && cover.full == null -> tr("重新混音")
+                        singing -> tr("生成翻唱")
+                        else -> tr("开始变声")
+                    }, onClick = { clip.stop(); vm.convert() },
+                        enabled = editable && (if (singing) cover.ready else st.srcInfo != null && (st.modelsReady || st.engineLoaded)),
+                        modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
+                    if (st.busy && st.srcLoading == null) {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(progress = st.progress)
+                        Text("${st.stage}  ${(st.progress * 100).roundToInt()}%", fontSize = 12.sp, color = Dim)
+                        if (st.fileVcStarted) TextButton(tr("取消转换"), onClick = { vm.cancelFileVc() }, modifier = Modifier.fillMaxWidth())
                     }
                 }
             }
+
+            // ---- 结果 ----
+            val result = if (singing) cover.full else st.resultFile
+            result?.let { rf ->
+                SmallTitle(tr("结果"))
+                Card(Modifier.fillMaxWidth().padding(Pad2)) {
+                    Column(Modifier.padding(16.dp)) {
+                        if (singing) {
+                            Text(tr("立体声 · %.1f 秒").format(cover.duration), fontWeight = FontWeight.Medium)
+                        } else {
+                            Text(tr("时长 %.1f 秒 · 用时 %.1f 秒").format(st.resultSeconds, st.elapsedMs / 1000.0), fontWeight = FontWeight.Medium)
+                            Text(st.resultDisplay ?: rf.name, fontSize = 11.sp, color = Dim)
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(if (clip.isPlaying("res")) tr("停止") else tr("试听"), onClick = { clip.toggle(ctx, "res", rf) }, enabled = !cover.busy, modifier = Modifier.weight(1f))
+                            TextButton(tr("导出"), onClick = { expOpen = rf }, enabled = !cover.busy, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+
+            // alpha91：点开始变声就显示（转换中+完成后保持同一条；BeaconHub 每次启动每位置只挑一次）
+            if ((!singing && st.fileVcStarted) || result != null) BeaconSlotCard("file_result", st.liveOn, Modifier.fillMaxWidth().padding(Pad2).padding(top = 12.dp))
+
+            val resCount = remember(st.resultFile, resList) { vm.listResults().size }
+            SmallTitle(tr("历史记录"))
+            Card(Modifier.fillMaxWidth().padding(Pad2)) {
+                ArrowPreference(title = tr("历史录音"), summary = tr("{0} 条", st.recCount), enabled = !cover.busy, onClick = { recList = vm.listRecordings() })
+                if (!singing && resCount > 0) ArrowPreference(title = tr("历史结果"), summary = tr("{0} 条，保留最近 {1} 条", resCount, MainViewModel.MAX_RESULTS), onClick = { resList = vm.listResults() })
+            }
         }
-
-        // alpha91：点开始变声就显示（转换中+完成后保持同一条；BeaconHub 每次启动每位置只挑一次）
-        if (st.fileVcStarted || st.resultFile != null) BeaconSlotCard("file_result", st.liveOn, Modifier.fillMaxWidth().padding(Pad2).padding(top = 12.dp))
-
-        val resCount = remember(st.resultFile, resList) { vm.listResults().size }
-        SmallTitle(tr("历史记录"))
-        Card(Modifier.fillMaxWidth().padding(Pad2)) {
-            ArrowPreference(title = tr("历史录音"), summary = tr("{0} 条", st.recCount), onClick = { recList = vm.listRecordings() })
-            if (resCount > 0) ArrowPreference(title = tr("历史结果"), summary = tr("{0} 条，保留最近 {1} 条", resCount, MainViewModel.MAX_RESULTS), onClick = { resList = vm.listResults() })
+        if (showCoverProgress) {
+            CoverProgress(project, cover, Modifier.fillMaxWidth().padding(Pad2).padding(bottom = bottom))
         }
     }
 
     expOpen?.let { f ->
+        if (singing && f == cover.full) {
+            CoverExportDialog(project, cover) { expOpen = null }
+            return@let
+        }
         WindowDialog(show = true, title = tr("导出"), summary = tr("存进「音乐/MicMask」，或直接分享"), onDismissRequest = { expOpen = null }) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(tr("WAV（无损，体积大）"), onClick = { vm.exportResult(f, m4a = false); expOpen = null }, modifier = Modifier.fillMaxWidth())
@@ -306,7 +362,7 @@ internal fun FilePage(
                         Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp))
                             .background(if (on) MiuixTheme.colorScheme.primary.copy(alpha = 0.12f) else MiuixTheme.colorScheme.secondaryContainer)
                             .combinedClickable(
-                                onClick = { if (picking) sel = if (on) sel - f else sel + f else if (!st.busy && !st.recording) { vm.useRecordingAsInput(f); recList = null } },
+                                onClick = { if (picking) sel = if (on) sel - f else sel + f else if (editable) { clip.stop(); vm.useRecordingAsInput(f); recList = null } },
                                 onLongClick = { picking = true; sel = sel + f })
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -332,7 +388,7 @@ internal fun FilePage(
                     TextButton(tr("取消多选"), onClick = { picking = false; sel = emptySet() }, modifier = Modifier.fillMaxWidth())
                 } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(tr("多选删除"), enabled = list.isNotEmpty(), onClick = { picking = true }, modifier = Modifier.weight(1f))
-                    TextButton(tr("导入音频"), enabled = !st.busy && !st.recording, onClick = { impPicker.launch(arrayOf("audio/*")) },
+                    TextButton(tr("导入音频"), enabled = editable, onClick = { impPicker.launch(arrayOf("audio/*")) },
                         modifier = Modifier.weight(1f), colors = ButtonDefaults.textButtonColorsPrimary())
                 }
             }
