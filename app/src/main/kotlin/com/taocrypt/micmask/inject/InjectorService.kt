@@ -301,7 +301,7 @@ class InjectorService : Binder {
                     liveSource = srcRaw and 0xffff
                     recCompat = (srcRaw and REC_COMPAT_FLAG) != 0
                     val gainDb = data.readFloat()
-                    readTune(data)
+                    readTune(data, withPitch = true)
                     livePitch = data.readPitch(semitones)
                     // 系统权限模式不能把 App 自己同时设为录音和注入目标。
                     if (inApp && uids.contains(Process.myUid())) {
@@ -415,7 +415,7 @@ class InjectorService : Binder {
                         fun checkIdle() = check(!running && epoch == calibrationEpoch.get()) { "测速不可用或会话已变化" }
                         val pitch = synchronized(engineLock) {
                             checkIdle()
-                            readTune(data)
+                            readTune(data, withPitch = true)
                             data.readPitch(semitones)
                         }
                         // Warmups can change the caller's affinity. A Binder worker must never inherit a trial mask.
@@ -1427,6 +1427,7 @@ class InjectorService : Binder {
     @Volatile private var tuneVoc = 0
     @Volatile private var tuneRms = 0f
     @Volatile private var tuneFormant = 0f
+    @Volatile private var tuneFormantAlgo = LiveRvc.FORMANT_PSOLA
     @Volatile private var tunePl = false
     @Volatile private var tuneDnIn = false
     @Volatile private var tuneDnOut = false
@@ -1510,7 +1511,8 @@ class InjectorService : Binder {
             (if (warn) "（≠ 管线 $SR，需重采样！）" else "（= 管线 $SR，低采样率设备由系统重采样）"))
     }
     /** 读高级参数并套到现有引擎；返回是否需要重载 */
-    private fun readTune(d: android.os.Parcel): Boolean {
+    private fun readTune(d: android.os.Parcel, withPitch: Boolean = false): Boolean {
+        var formantAlgo = LiveRvc.FORMANT_PSOLA
         val previousSettings = calibrationSettings()
         val previousPin = tunePin
         val previousPr3 = schedPr3
@@ -1560,16 +1562,25 @@ class InjectorService : Binder {
                             if (bl != tuneBtLazy) slog('I', "按需占用 → ${if (bl) "开" else "关"}")
                             tuneBtLazy = bl
                             if (d.dataAvail() >= 4) tunePostFx = PostFxConfig.decode(d.readString())
+                            // 启动 / 校准的音高模式占两个 int，保留读取位置给 readPitch。
+                            val pitchBytes = if (withPitch) 8 else 0
+                            if (d.dataAvail() >= pitchBytes + 4) {
+                                val pos = d.dataPosition()
+                                d.setDataPosition(pos + pitchBytes)
+                                if (d.readInt() == LiveRvc.FORMANT_ENV) formantAlgo = LiveRvc.FORMANT_ENV
+                                if (withPitch) d.setDataPosition(pos)
+                            }
                         }
                     }
                 }
             }
             slog('I', "声纹门限参数：${if (tuneVpOn) "开" else "关"} 放行阈值=$tuneVpThr 拦截阈值=${"%.2f".format(com.taocrypt.micmask.VpDecision.thresholds(tuneVpThr).second)} 声纹=${tuneVpEmb?.size ?: 0} 维 模型=${if (models.containsKey(com.taocrypt.micmask.SpeakerEmbedder.MODEL)) "已送达" else "未送达"}")
         }
+        tuneFormantAlgo = formantAlgo
         engine?.voiceprint(vpEffective(), tuneVpThr, tuneVpEmb)
         val plChanged = engine?.let { it.phaseLock != tunePl } ?: false
-        engine?.let { it.rmsFollow = tuneRms; it.formant = tuneFormant; it.phaseLock = tunePl; it.denoiseIn = tuneDnIn; it.denoiseOut = tuneDnOut }
-        slog('I', "音色参数：响度跟随=$tuneRms 共振峰=$tuneFormant 相位锁定=$tunePl 输入降噪=$tuneDnIn 输出降噪=$tuneDnOut")
+        engine?.let { it.rmsFollow = tuneRms; it.formant = tuneFormant; it.formantAlgo = tuneFormantAlgo; it.phaseLock = tunePl; it.denoiseIn = tuneDnIn; it.denoiseOut = tuneDnOut }
+        slog('I', "音色参数：响度跟随=$tuneRms 共振峰=$tuneFormant 共振峰算法=${LiveRvc.formantAlgoLabel(tuneFormantAlgo)} 相位锁定=$tunePl 输入降噪=$tuneDnIn 输出降噪=$tuneDnOut")
         engine?.indexRate = tuneIdx; engine?.protect = tuneProtect; engine?.adpfTight = tuneAdpf
         engine?.backlogMode = tuneBacklog; engine?.npuGreyNeon = tuneNpuGrey
         // 声码器只看低 2 位（4 = HuBERT NPU、8 = 音高 FCPE、16 = NEON 合并计算）
@@ -1676,7 +1687,7 @@ class InjectorService : Binder {
             it.tune(tuneTier, tuneGate, tuneFeat, tuneSyn)
             it.pinBig = tunePin; it.indexRate = tuneIdx; it.protect = tuneProtect; it.adpfTight = tuneAdpf; it.setVocoder(tuneVoc)
             it.schedPr3 = schedPr3; it.backlogMode = tuneBacklog; it.npuGreyNeon = tuneNpuGrey
-            it.rmsFollow = tuneRms; it.formant = tuneFormant; it.phaseLock = tunePl; it.denoiseIn = tuneDnIn; it.denoiseOut = tuneDnOut
+            it.rmsFollow = tuneRms; it.formant = tuneFormant; it.formantAlgo = tuneFormantAlgo; it.phaseLock = tunePl; it.denoiseIn = tuneDnIn; it.denoiseOut = tuneDnOut
             it.pitchConfig = { livePitch }
             it.postFxConfig = { tunePostFx }
             it.voiceprint(vpEffective(), tuneVpThr, tuneVpEmb)

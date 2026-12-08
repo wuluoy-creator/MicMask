@@ -14,6 +14,7 @@ import android.os.ParcelFileDescriptor
 import com.taocrypt.micmask.BuildConfig
 import com.taocrypt.micmask.L
 import com.taocrypt.micmask.LivePitch
+import com.taocrypt.micmask.LiveRvc
 import rikka.shizuku.Shizuku
 import java.io.File
 import kotlin.math.roundToInt
@@ -883,8 +884,7 @@ object MicInjector {
                         it.writeFloat(initialPitch.semitones)
                         it.writeInt(source or (if (recCompat) InjectorService.REC_COMPAT_FLAG else 0))
                         it.writeFloat(outputGainDb)
-                        writeTune(it, postFx = initialPostFx)
-                        it.writePitchMode(initialPitch)
+                        writeTune(it, postFx = initialPostFx, pitch = initialPitch)
                     }) { r -> r.readString() }
                 }.getOrElse { it.message ?: tr("调用失败") }
                 if (err != null) {
@@ -1124,7 +1124,8 @@ object MicInjector {
         // 延迟约 = 块长 + 块就绪至推送 + 至混音器待播（旧服务不报待播时用输出缓冲代替）；实时率 = 阶段负载 ÷ 块长。新版细项放进展开明细第一行
         // after-212a6：「至混音器待播」是开麦时起点算出的「已录 − 已播」，本身已含块长与处理时间，再加 blk+lag 重复计算（vivo 实测显示 1100，
         // 热切换后 generation 对不上退回输出缓冲口径显示 700 多，看起来像「热切换降延迟」）。统一按 块长 + 就绪至推送 + 输出缓冲，冷启动与热切换同口径
-        val est = blk + lag + ob.toLong()
+        val formantLat = p["fmLat"] ?: 0L
+        val est = blk + lag + ob.toLong() + formantLat
         latFeed(blk, est, rtf, p, kv)
         perfLine = tr("延迟约 {0} ms · 实时率 {1}", est, "%.2f".format(rtf)) + (if (rtf > 0.9f) " ⚠" else "") + slowTail
         perfDetail = listOf(
@@ -1137,7 +1138,8 @@ object MicInjector {
             if ((p["wdrop"] ?: 0L) > 0L) tr("最近 {0} 次放行丢了 {1} 块，实时率按处理不过来的比例计", (p["wn"] ?: 0L) + (p["wdrop"] ?: 0L), p["wdrop"] ?: 0L) else "",
             tr("输出缓冲 {0} ms · 断流 {1} · 麦电平 {2} · 目标在录 {3}", ob, kv["under"], kv["live"], kv["recs"]),
             kv["micQueued"]?.toLongOrNull()?.let { tr("输入排队 {0} ms · 本次采集覆盖 {1} ms", it / 48, (kv["micLost"]?.toLongOrNull() ?: 0) / 48) }.orEmpty(),
-            tr("延迟约 = 块长 + 块就绪至推送 + 输出缓冲；实时率 = 阶段负载 ÷ 块长，接近 1 会断音"),
+            if (formantLat > 0) tr("共振峰（包络）算法延迟 {0} ms，已计入延迟约", formantLat) else "",
+            tr("延迟约 = 块长 + 块就绪至推送 + 输出缓冲 + 算法延迟。实时率 = 阶段负载 ÷ 块长，接近 1 会断音"),
             sa?.let { tr("{0} 在前台录音时丢块 {1}%，大核约 {2} MHz（峰值的 {3}%），像是系统给它限了频", appLabel(it.pkg), it.dropPct, it.bigMhz, it.freqPct) }.orEmpty(),
         ).filter { it.isNotEmpty() }.joinToString("\n")
     }
@@ -1206,8 +1208,7 @@ object MicInjector {
             call(InjectorService.TX_RVC_CALIBRATE, { d ->
                 d.writeInt(if (clear) 1 else 0)
                 d.writeFloat(pitch.semitones)
-                writeTune(d)
-                d.writePitchMode(pitch)
+                writeTune(d, pitch = pitch)
             }) { r -> r.readString() } ?: "失败：测试服务没有返回结果"
         }.getOrElse { "失败：${it.message}" }
     }
@@ -1235,12 +1236,8 @@ object MicInjector {
 
     private fun Parcel.writePitchMode(pitch: LivePitch) {
         // 旧注入服务把第一个非零值读成男声→女声，女声→男声的模式放在后面。
-        if (pitch.modeId == LivePitch.FEMALE_TO_MALE.modeId) {
-            writeInt(0)
-            writeInt(pitch.modeId)
-        } else {
-            writeInt(pitch.modeId)
-        }
+        writeInt(if (pitch.modeId == LivePitch.FEMALE_TO_MALE.modeId) 0 else pitch.modeId)
+        writeInt(pitch.modeId)
     }
 
     /** (距上次有声输出 ms, 输出缓冲 ms)；未连接返回 null */
@@ -1267,6 +1264,7 @@ object MicInjector {
     @Volatile var tuneVoc = 0
     @Volatile var tuneRms = 0f
     @Volatile var tuneFormant = 0f
+    @Volatile var tuneFormantAlgo = LiveRvc.FORMANT_PSOLA
     @Volatile var tunePl = false
     @Volatile var tuneDnIn = false
     @Volatile var tuneDnOut = false
@@ -1291,7 +1289,7 @@ object MicInjector {
     @Volatile var tuneBtLazy = false
     @Volatile internal var tunePostFx: String? = null
     private fun writeTune(d: Parcel, tier: Int = tuneTier, voc: Int = tuneVoc, feat: Int = tuneFeat, syn: Int = tuneSyn,
-                          postFx: String? = tunePostFx) { d.writeInt(tier); d.writeFloat(tuneGate); d.writeInt(feat); d.writeInt(syn); d.writeInt(if (tunePin) 1 else 0); d.writeFloat(tuneIdx); d.writeInt(voc); d.writeFloat(tuneRms); d.writeFloat(tuneFormant); d.writeInt(if (tunePl) 1 else 0); d.writeInt(if (tuneDnIn) 1 else 0); d.writeInt(if (tuneDnOut) 1 else 0); d.writeInt(tuneMic)
+                          postFx: String? = tunePostFx, pitch: LivePitch? = null) { d.writeInt(tier); d.writeFloat(tuneGate); d.writeInt(feat); d.writeInt(syn); d.writeInt(if (tunePin) 1 else 0); d.writeFloat(tuneIdx); d.writeInt(voc); d.writeFloat(tuneRms); d.writeFloat(tuneFormant); d.writeInt(if (tunePl) 1 else 0); d.writeInt(if (tuneDnIn) 1 else 0); d.writeInt(if (tuneDnOut) 1 else 0); d.writeInt(tuneMic)
         // 声纹门限（追加在末尾，旧版 shell 读到 tuneMic 就停，兼容）
         val e = tuneVpEmb
         d.writeInt(if (tuneVpOn) 1 else 0); d.writeFloat(tuneVpThr); d.writeInt(e?.size ?: 0); e?.forEach { d.writeFloat(it) }
@@ -1310,6 +1308,9 @@ object MicInjector {
         // 按需占用（2.1.4-alpha.2）：追加在调度诊断之后；旧版 shell 读完调度诊断就停，忽略此字段
         d.writeInt(if (tuneBtLazy) 1 else 0)
         d.writeString(postFx)
+        if (pitch != null) d.writePitchMode(pitch)
+        // 共振峰算法追加在现有字段之后，避免旧服务误读 PostFx / 音高模式。
+        d.writeInt(tuneFormantAlgo)
     }
     /** 变声中录入声纹门限的进度 / 结果（TX_VP_ENROLL 应答）；state 见 InjectorService.TX_VP_ENROLL */
     class VpEnroll(val state: Int, val sec: Int, val levelDb: Float, val err: Int, val detail: String,

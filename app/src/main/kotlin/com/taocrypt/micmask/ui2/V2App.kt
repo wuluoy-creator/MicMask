@@ -103,6 +103,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.taocrypt.micmask.HubertSource
 import com.taocrypt.micmask.LivePitch
+import com.taocrypt.micmask.LiveRvc
 import com.taocrypt.micmask.MainViewModel
 import com.taocrypt.micmask.UiState
 import com.taocrypt.micmask.repo.ModelRepo
@@ -942,6 +943,17 @@ private fun ExperimentalSettings(vm: MainViewModel, st: UiState) {
             Slider(value = fmt, onValueChange = { setFmt(it) }, valueRange = -6f..6f,
                 onValueChangeFinished = { vm.commitAiTune() })
             Text(tr("音高不变，只改声音的厚薄：往右更细更亮，往左更厚更沉。实验功能，默认 0"), fontSize = 12.sp, color = Summary)
+            var formantAlgo by remember(vm.aiResetGen.intValue) { mutableIntStateOf(vm.aiFormantAlgo()) }
+            Text(tr("共振峰算法"), Modifier.padding(top = 10.dp), fontSize = 14.sp)
+            SchedChips(listOf(LiveRvc.FORMANT_PSOLA to "PSOLA", LiveRvc.FORMANT_ENV to tr("包络（实验）")), formantAlgo) {
+                formantAlgo = it
+                vm.setAiFormantAlgo(it)
+            }
+            Text(
+                if (formantAlgo == LiveRvc.FORMANT_ENV) tr("实验：保留音高，也处理清辅音。开启偏移会增加 CPU 开销和约 30 ms 延迟")
+                else tr("默认算法：只处理有声部分，开销低，无额外延迟"),
+                modifier = Modifier.padding(top = 6.dp), fontSize = 12.sp, color = Summary,
+            )
             var pl by remember(vm.aiResetGen.intValue) { mutableStateOf(vm.aiPhaseLock()) }
             SwitchPreference(checked = pl, onCheckedChange = { pl = it; vm.setAiPhaseLock(it) }, title = tr("相位锁定"),
                 summary = tr("让每段合成的声音首尾相位接上，减轻块与块之间的轻微「嗒嗒」声。实验功能，切换会重新加载模型"))

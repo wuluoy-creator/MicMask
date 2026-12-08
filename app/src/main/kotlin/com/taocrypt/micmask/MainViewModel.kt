@@ -756,7 +756,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun clipSig(fx: PostFxSettings = postFx.value): String {
         val st = _state.value
-        return "${ModelStore.currentVoice(ctx)}|${st.aiPitch}|${st.aiTier}|${st.aiGate}|${st.aiFeatTh}|${st.aiSynTh}|${aiIndex()}|$fx"
+        return "${ModelStore.currentVoice(ctx)}|${st.aiPitch}|${st.aiTier}|${st.aiGate}|${st.aiFeatTh}|${st.aiSynTh}|${aiIndex()}|${aiFormant()}|${aiFormantAlgo()}|$fx"
     }
 
     private fun clipStale(): Boolean =
@@ -797,7 +797,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             .also { it.pickCache = File(ctx.filesDir, "pick_clip_$voice.txt"); it.tune(tu.aiTier, tu.aiGate, tu.aiFeatTh, tu.aiSynTh); it.setVocoder(aiTuneVoc()); clipEngine = it; clipEngineVoice = voice }
                     }
                     e.indexRate = aiIndex(); e.protect = aiProtect(); e.setVocoder(aiTuneVoc())
-                    e.rmsFollow = aiRms(); e.formant = aiFormant()
+                    e.rmsFollow = aiRms(); e.formant = aiFormant(); e.formantAlgo = aiFormantAlgo()
                     e.postFxConfig = { fx }
                     if (e.phaseLock != aiPhaseLock()) { e.phaseLock = aiPhaseLock(); e.release() }
                     e.pitchConfig = { st0.aiPitch }
@@ -1042,7 +1042,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         inj.tuneAdpf = aiAdpfTight()
         inj.tuneSched = com.taocrypt.micmask.RvcSched.pack(aiSchedMode(), aiBacklog(), aiNpuGrey())
         inj.tuneVoc = aiTuneVoc()
-        inj.tuneRms = aiRms(); inj.tuneFormant = aiFormant(); inj.tunePl = aiPhaseLock(); inj.tuneDnIn = aiDnIn(); inj.tuneDnOut = aiDnOut()
+        inj.tuneRms = aiRms(); inj.tuneFormant = aiFormant(); inj.tuneFormantAlgo = aiFormantAlgo(); inj.tunePl = aiPhaseLock(); inj.tuneDnIn = aiDnIn(); inj.tuneDnOut = aiDnOut()
         inj.tuneMic = aiMic()
         inj.tuneBtLazy = btLazy()
         inj.tuneAec = aecMode()
@@ -1282,6 +1282,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun aiRms(): Float = prefs.getFloat("ai_rms", 0f)
     fun aiFormant(): Float = prefs.getFloat("ai_formant", 0f)
+    fun aiFormantAlgo(): Int = prefs.getInt("ai_formant_algo", LiveRvc.FORMANT_PSOLA)
     fun aiPhaseLock(): Boolean = prefs.getBoolean("ai_phase_lock", false)
     /** 输入/输出降噪（谱门限）：即时生效，不重载 */
     fun aiDnIn(): Boolean = prefs.getBoolean("ai_dn_in", false)
@@ -1291,6 +1292,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 响度跟随 / 共振峰：不重载，松手后 commitAiTune 推给运行中的引擎；相位锁定会重载合成器 */
     fun setAiRms(v: Float) { prefs.edit().putFloat("ai_rms", v).apply(); com.taocrypt.micmask.inject.MicInjector.tuneRms = v; clipEngine?.rmsFollow = v }
     fun setAiFormant(v: Float) { prefs.edit().putFloat("ai_formant", v).apply(); com.taocrypt.micmask.inject.MicInjector.tuneFormant = v; clipEngine?.formant = v }
+    fun setAiFormantAlgo(v: Int) {
+        prefs.edit().putInt("ai_formant_algo", v).apply()
+        com.taocrypt.micmask.inject.MicInjector.tuneFormantAlgo = v
+        clipEngine?.formantAlgo = v
+        L.i("UI 共振峰算法 → ${LiveRvc.formantAlgoLabel(v)}")
+        commitAiTune()
+    }
     fun setAiPhaseLock(v: Boolean) { prefs.edit().putBoolean("ai_phase_lock", v).apply(); com.taocrypt.micmask.inject.MicInjector.tunePl = v; commitAiTune() }
     /** 声码器（pref ai_vocoder = auto / ort / neon16 / npu）→ 0 自动 1 ORT 整图 2 NEON fp16 3 骁龙 NPU */
     fun aiVocoder(): Int = when (prefs.getString("ai_vocoder", "auto")) { "ort" -> 1; "neon16" -> 2; "npu" -> 3; else -> 0 }
@@ -1695,6 +1703,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().remove("ai_sched").remove("ai_backlog").remove("ai_adpf_tight").remove("ai_npu_grey_neon").apply()
         syncSched()
         setAiRms(0f); setAiFormant(0f); setAiPin(true); setAiMic(0); setIndexCap(IndexConvert.CAP_DEFAULT)
+        prefs.edit().remove("ai_formant_algo").apply()
+        com.taocrypt.micmask.inject.MicInjector.tuneFormantAlgo = LiveRvc.FORMANT_PSOLA
+        clipEngine?.formantAlgo = LiveRvc.FORMANT_PSOLA
         prefs.edit().putBoolean("ai_phase_lock", false).putBoolean("ai_dn_in", false).putBoolean("ai_dn_out", false).apply()
         com.taocrypt.micmask.inject.MicInjector.tunePl = false; com.taocrypt.micmask.inject.MicInjector.tuneDnIn = false; com.taocrypt.micmask.inject.MicInjector.tuneDnOut = false
         commitAiTune(); aiResetGen.intValue++

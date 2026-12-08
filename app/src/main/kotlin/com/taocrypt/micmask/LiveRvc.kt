@@ -12,6 +12,7 @@ import com.taocrypt.micmask.OrtLoad.closeOwned
 import micmask.core.BenchmarkSpeech
 import micmask.core.CaptureWindow
 import micmask.core.CpuPolicy
+import micmask.core.FormantEnvShifter
 import micmask.core.Mel
 import micmask.core.PostFx
 import micmask.core.PostFxSettings
@@ -59,6 +60,12 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile var rmsFollow = 0f
     /** 共振峰偏移（半音，-6..6）：音高不变，只移音色的共振峰 */
     @Volatile var formant = 0f
+    @Volatile var formantAlgo = FORMANT_PSOLA
+    // 只在合成线程上处理连续输出。默认 PSOLA 不需要初始化 FFT。
+    private var formantEnvelope: FormantEnvShifter? = null
+    private var formantWorkNs = 0L
+    @Volatile private var formantLatencySamples = 0
+    private val formantLatencyMs get() = formantLatencySamples * 1000 / SR
     /** 输入/输出降噪（TorchGate 式谱门限，alpha.7）；即时生效 */
     @Volatile var denoiseIn = false
     @Volatile var denoiseOut = false
@@ -141,6 +148,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
         /** 与 HuBERT NPU 的第 3 位一起传入，标记随应用打包的 FP16 权重图。 */
         internal const val HUBERT_FP16_FLAG = 32
         val NETG_FILES = ModelStore.LIVE_NETG_ALL
+        const val FORMANT_PSOLA = 0
+        const val FORMANT_ENV = 1
+        fun formantAlgoLabel(a: Int) = if (a == FORMANT_ENV) "包络（实验）" else "PSOLA"
         const val SR = 48000
         const val T = 100                 // 流式窗口帧数（10 ms/帧）
 
@@ -594,6 +604,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
     /** 拖尾剩余块数（只在 featExec 单线程里读写） */
     private val speechGate = RvcSpeechGate(SR / 200, GATE_HOLD)
     private val stFeat = ArrayList<Long>(); private val stSyn = ArrayList<Long>(); private val stLag = ArrayList<Long>()
+    private val stFormantUs = ArrayList<Long>()
     private var pulls = 0; private var pullSamples = 0L; private var pullGapMax = 0L; private var lastPullT = 0L; private var pumpStatT = 0L
 
     private fun pct(a: List<Long>, p: Double): Long = RvcReplayClock.percentile(a, p)
@@ -605,11 +616,13 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile private var lastOverWarn = 0L
     /** 给 UI 状态行：blk 块长 / feat syn lag 中位 / fp95 sp95 lp95 / over 超预算块 / n 推理块 / drop 丢块 / gated 静音块（键:值;） */
     @Synchronized fun perf(): String {
-        if (wLag.isEmpty()) return "blk:${BLOCK * 10};n:0;gated:$gated;drop:$dropped"
+        val fmLat = formantLatencyMs
+        val envelopeLatency = if (fmLat > 0) ";fmLat:$fmLat" else ""
+        if (wLag.isEmpty()) return "blk:${BLOCK * 10};n:0;gated:$gated;drop:$dropped$envelopeLatency"
         return "blk:${BLOCK * 10};feat:${pct(wFeat.toList(), .5)};syn:${pct(wSyn.toList(), .5)};lag:${pct(wLag.toList(), .5)};" +
             "fp95:${pct(wFeat.toList(), .95)};sp95:${pct(wSyn.toList(), .95)};lp95:${pct(wLag.toList(), .95)};work:${pct(wWork.toList(), .5)};over:$nOver;n:$nBlocks;drop:$dropped;gated:$gated" +
             // 2.1.4-alpha.2：27 版调度最近 30 次放行中处理 / 在途满丢弃的块数（App 据此修正实时率：丢块说明已饱和）
-            ";wn:${wAdm.count { !it }};wdrop:${wAdm.count { it }}"
+            ";wn:${wAdm.count { !it }};wdrop:${wAdm.count { it }}$envelopeLatency"
     }
     /** 2.1.4-alpha.2：27 版调度最近 [W_ADM] 次放行结果（false = 处理，true = 在途满丢弃）；PR #3 调度只有 false */
     private val wAdm = ArrayDeque<Boolean>()
@@ -641,7 +654,10 @@ class LiveRvc(private val open0: (String) -> Any?) {
         nBlocks++; if (work > blockMs) nOver++
         if (replay == null) tierOverload.block(System.nanoTime() / 1_000_000L, blockMs, work)
         stFeat.add(feat); stSyn.add(syn); stLag.add(lag); stLagIn.add(lagIn)
+        if (formantWorkNs > 0L) stFormantUs.add(formantWorkNs / 1000L)
         if (stLag.size >= 20) {
+            val formantSummary = if (stFormantUs.isEmpty()) "" else
+                " | 共振峰 包络（实验）每块 p50=${pct(stFormantUs, .5) / 1000.0} max=${stFormantUs.max() / 1000.0}ms（${stFormantUs.size} 块），当前延迟 +${formantLatencyMs}ms"
             L.i("live 汇总(20块) 特征 p50=${pct(stFeat, .5)} p95=${pct(stFeat, .95)} max=${stFeat.max()}ms | 合成 p50=${pct(stSyn, .5)} p95=${pct(stSyn, .95)} max=${stSyn.max()}ms | " +
                 "就绪到推送 p50=${pct(stLag, .5)} p95=${pct(stLag, .95)}ms | 预算 ${BLOCK * 10}ms | 丢块累计 $dropped 静音块累计 $gated" +
                 (if (spk.active) " 声纹压低累计 ${spk.blocked}" else "") +
@@ -654,7 +670,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 "（累计 $capDrops 块/${capDroppedSamples * 1000 / SR}ms，说话段丢弃样本 $capDroppedSamples，上限 ${if (backlogMode == RvcBacklog.OFF) "无" else "${RvcBacklog.limitSamples(backlogMode, BLOCK_S) * 1000 / SR}ms"}）" +
                 (if (!adaptiveCpu) " 在途满丢块累计 $admitDrops" else "") +
                 " | 含输入排队 p50=${pct(stLagIn, .5)} p95=${pct(stLagIn, .95)}ms" +
-                " | 大核MHz(当前/上限) ${CpuFreq.bigLine()} | ADPF 目标 ${RvcAdpf.targetNs(BLOCK * 10, adpfTight) / 1_000_000}ms（${RvcAdpf.label(adpfTight)}）")
+                " | 大核MHz(当前/上限) ${CpuFreq.bigLine()} | ADPF 目标 ${RvcAdpf.targetNs(BLOCK * 10, adpfTight) / 1_000_000}ms（${RvcAdpf.label(adpfTight)}）" + formantSummary)
+            stFormantUs.clear()
             stFeat.clear(); stSyn.clear(); stLag.clear(); stPre.clear(); stDec.clear(); stQueue.clear(); stWait.clear(); stLagIn.clear(); stCapDrops = 0; stCapMs = 0; stSilMs = 0
         }
     }
@@ -1310,6 +1327,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         if (tier == 3 && LEN == 35 && CUT == 0 && netG != null) { CUT = 5; L.i("live 高级 0.25s：恢复每步 ${BLOCK * 10}ms"); onConfig?.invoke(BLOCK * 10) }
         history.clear(); fresh = 0; sinceSub = 0; dnFresh = true; tgIn.reset(); tgOut.reset(); dropped = 0; gated = 0; blkSeq = 0; synchronized(this) { wWork.clear(); wFeat.clear(); wSyn.clear(); wLag.clear(); stFeat.clear(); stSyn.clear(); stLag.clear(); stPre.clear(); stDec.clear(); nBlocks = 0; nOver = 0
             stQueue.clear(); stWait.clear(); stLagIn.clear(); stCapDrops = 0; stCapMs = 0; capDrops = 0; capDroppedSamples = 0
+            stFormantUs.clear(); formantLatencySamples = 0
             stSilMs = 0; silenceTrimmedSamples = 0; admitDrops = 0; wAdm.clear(); twDrop0 = 0; twGated0 = 0 }
         runStartNs = System.nanoTime()
         logActiveModels()
@@ -1322,6 +1340,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         synExec.execute {
             outGain = 1f
             overlap.reset()
+            formantEnvelope?.reset()
             postFx.reset()
             hint.start(affinity.stageTids, activeHintHelpers(), RvcAdpf.targetNs(BLOCK * 10, adpfTight), RvcAdpf.label(adpfTight))
         }
@@ -1463,7 +1482,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         val b = synchronized(out) { out.toByteArray() }
         val y = ShortArray(b.size / 2) { i -> ((b[2 * i].toInt() and 0xff) or (b[2 * i + 1].toInt() shl 8)).toShort() }
         // 流式有约一块的延迟：去掉开头的延迟段，长度对齐输入
-        val lead = minOf(maxOf(0, y.size - pcm48.size), XF)
+        val lead = minOf(maxOf(0, y.size - pcm48.size), XF + formantLatencySamples)
         return y.copyOfRange(minOf(lead, y.size), minOf(y.size, lead + pcm48.size))
     }
 
@@ -2040,16 +2059,19 @@ class LiveRvc(private val open0: (String) -> Any?) {
                         val y = fitRvcOutput(runNetG(phone, pitch, pitchf), block.samples + XF)
                         val afterModel = if (trace) System.nanoTime() else 0L
                         if (pl) { var a = phAcc.toDouble(); val o = T - y.size / UPP; for (j in 0 until block.samples / UPP) { val r = pitchf[o + j] / 100.0 + 0.5; a += r - Math.floor(r) - 0.5 }; phAcc = (a - Math.floor(a)).toFloat() }
-                        post(y, win48raw, pitchf)
+                        val useEnvelope = formantAlgo == FORMANT_ENV
+                        val formantShift = formant
+                        post(y, win48raw, pitchf, if (useEnvelope) 0f else formantShift)
                         val cleanOutput = denoiseOut
                         val beforeDenoise = if (trace && cleanOutput) System.nanoTime() else 0L
                         if (cleanOutput) runCatching { tgOut.process(y, output = y) }.onFailure { L.e("输出降噪失败", it); denoiseOut = false }
                         val outputDenoiseUs = if (trace && cleanOutput) (System.nanoTime() - beforeDenoise) / 1000 else 0L
                         applyGain(y, if (vpLow) attenGain else 1f)
                         val t2 = System.nanoTime()
-                        lastSynMs = (t2 - t1) / 1_000_000
-                        val emitted = emit(y)
+                        val emitted = emit(y, useEnvelope = useEnvelope, formantShift = formantShift)
                         val t3 = System.nanoTime()
+                        lastSynMs = (t2 - t1 + formantWorkNs) / 1_000_000
+                        val pushMs = (t3 - t2 - formantWorkNs) / 1_000_000
                         val lag = (t3 - tAvail) / 1_000_000
                         if (trace) {
                             val tailLevels = if (decision == RvcSpeechGate.Decision.TAIL && emitted != null)
@@ -2057,7 +2079,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                             val vocTag = if (usedVoc && voc != null) "(前半${lastPreMs}+${voc?.kind}声码器${lastDecMs})" else ""
                             var pk = 0f; for (v in y) pk = maxOf(pk, kotlin.math.abs(v))
                             L.m("live 块#$id in=${"%.0f".format(db)}dB 等待=${waitFeat}ms 重采样=${(tH - t0) / 1_000_000} hubert=${(tR - tH) / 1_000_000}${if (idxMs > 0) "(检索 $idxMs)" else ""} rmvpe=${(tE - tR) / 1_000_000}$f0Tag 特征=${featMs}${if (nProt >= 0) " 保护=$nProt" else ""} " +
-                                "排队=${(t1 - tQ) / 1_000_000} 合成=$lastSynMs$vocTag 推送=${(t3 - t2) / 1_000_000} 就绪到推送=${lag}ms 浊音帧=$voiced/$T 峰值=${"%.2f".format(pk)} 在途=${blockOrder.pending} blockMs=$blockMs gate=$decision " +
+                                "排队=${(t1 - tQ) / 1_000_000} 合成=$lastSynMs$vocTag 推送=$pushMs 就绪到推送=${lag}ms 浊音帧=$voiced/$T 峰值=${"%.2f".format(pk)} 在途=${blockOrder.pending} blockMs=$blockMs gate=$decision " +
                                 "inputDenoiseUs=$inputDenoiseUs decimateUs=${(tH - beforeResample) / 1000} synthModelUs=${(afterModel - t1) / 1000} synthTailUs=${(t2 - afterModel) / 1000} outputDenoiseUs=$outputDenoiseUs$tailLevels")
                         }
                         // 特征与合成分线程流水，吞吐只看较慢的一段是否超过块长；端到端只是延迟，超过 2 倍块长才提示。5 s 内最多一条
@@ -2073,7 +2095,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                         if (replay != null) {
                             replaySamples += ReplaySample(lag, featMs, lastSynMs, waitFeat, (t1 - tQ) / 1_000_000,
                                 (tH - t0) / 1_000_000, (tR - tH) / 1_000_000, (tE - tR) / 1_000_000,
-                                (t3 - t2) / 1_000_000, if (usedVoc) lastPreMs else 0, if (usedVoc) lastDecMs else 0)
+                                pushMs, if (usedVoc) lastPreMs else 0, if (usedVoc) lastDecMs else 0)
                         } else if (blockMs == BLOCK * 10 && t3 - startT >= 5_000_000_000L && health.overBudget(slow > blockMs)) {
                             considerRecovery("暖机后连续五块超预算", sustained = true)
                         }
@@ -2101,8 +2123,8 @@ class LiveRvc(private val open0: (String) -> Any?) {
     @Volatile private var phAcc = 0f
 
     /** 合成后处理：共振峰偏移（按 f0 的基音同步重叠相加，PSOLA）→ 响度跟随。y 与 win48 末端对齐 */
-    private fun post(y: FloatArray, win48: FloatArray, pitchf: FloatArray) {
-        val fm = formant; val rf = rmsFollow
+    private fun post(y: FloatArray, win48: FloatArray, pitchf: FloatArray, fm: Float) {
+        val rf = rmsFollow
         val n = y.size; val fr = n / UPP; val o = T - fr
         if (kotlin.math.abs(fm) >= 0.05f && o >= 0) {
             val r = Math.pow(2.0, fm / 12.0)
@@ -2145,14 +2167,41 @@ class LiveRvc(private val open0: (String) -> Any?) {
     private fun emitGap(samples: Int) = emit(FloatArray(samples + XF), synthesized = false)
 
     /** Input includes the overlap. Its emitted duration belongs to the captured block. */
-    private fun emit(y: FloatArray, synthesized: Boolean = true): ShortArray? {
+    private fun emit(
+        y: FloatArray, synthesized: Boolean = true,
+        useEnvelope: Boolean = formantAlgo == FORMANT_ENV, formantShift: Float = formant,
+    ): ShortArray? {
+        formantWorkNs = 0L
         if (!running) return null
         val samples = y.size - XF
         overlap.blend(y, samples, synthesized)
+        // 只处理交叉淡化后实际送出的样本，尾部重叠区留给下一块。
+        formantWorkNs = applyFormantEnvelope(y, samples, useEnvelope, formantShift)
         postFxConfig?.let { postFx.process(y, samples, it()) }
         val out = ShortArray(samples) { i -> (y[i] * 32767f).toInt().coerceIn(-32768, 32767).toShort() }
         io?.push(out)
         return out
+    }
+
+    private fun applyFormantEnvelope(y: FloatArray, samples: Int, selected: Boolean, shift: Float): Long {
+        val previous = formantEnvelope
+        val wasActive = previous?.active == true
+        if (!selected && !wasActive) {
+            formantEnvelope = null
+            return 0L
+        }
+        val semitones = if (selected) shift else 0f
+        val measure = wasActive || kotlin.math.abs(semitones) >= FormantEnvShifter.BYPASS_EPS
+        val started = if (measure) System.nanoTime() else 0L
+        val shifter = previous ?: FormantEnvShifter(SR).also { formantEnvelope = it }
+        shifter.setSemitones(semitones)
+        shifter.process(y, 0, samples)
+        val elapsed = if (measure) System.nanoTime() - started else 0L
+        formantLatencySamples = if (shifter.active) shifter.latencySamples else 0
+        if (shifter.active && !wasActive) {
+            L.i("live 共振峰算法=包络（实验）启用：${"%+.1f".format(semitones)} 半音，n_fft ${shifter.nFft} / 帧移 ${shifter.hop} / lifter ${shifter.lifter} / 真包络 ${shifter.iters} 轮，算法延迟 ${formantLatencyMs}ms")
+        }
+        return elapsed
     }
 
     @Volatile private var hubertNpu = false
