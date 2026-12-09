@@ -32,51 +32,33 @@ import kotlin.math.sqrt
 
 data class LivePitch(
     val semitones: Float = 0f,
-    val speechPitch: Rmvpe.SpeechPitch? = null,
     val pitchCurve: List<Float> = List(CURVE_HZ.size) { 0f },
 ) {
-    val modeId: Int get() = speechPitch?.id ?: 0
-
-    fun normalized(): LivePitch = copy(
-        semitones = semitones.takeIf { it.isFinite() }?.coerceIn(-24f, 24f) ?: 0f,
-        pitchCurve = List(CURVE_HZ.size) { i -> pitchCurve.getOrNull(i)?.let { if (it.isFinite()) it.coerceIn(-6f, 6f) else 0f } ?: 0f },
-    )
-
-    fun curveShiftAt(hz: Float): Float {
-        if (!hz.isFinite() || hz <= 0f || pitchCurve.size != CURVE_HZ.size) return 0f
-        if (hz <= CURVE_HZ.first()) return pitchCurve.first()
-        if (hz >= CURVE_HZ.last()) return pitchCurve.last()
-        val x = kotlin.math.ln(hz.toDouble())
-        for (i in 0 until CURVE_HZ.lastIndex) {
-            val left = CURVE_HZ[i]
-            val right = CURVE_HZ[i + 1]
-            if (hz <= right) {
-                val t = ((x - kotlin.math.ln(left.toDouble())) /
-                    (kotlin.math.ln(right.toDouble()) - kotlin.math.ln(left.toDouble()))).toFloat()
-                return pitchCurve[i] + (pitchCurve[i + 1] - pitchCurve[i]) * t
-            }
-        }
-        return pitchCurve.last()
+    fun normalized(): LivePitch {
+        // 五节点版本在 400 Hz 以上沿用末点，扩展后默认保留原曲线。
+        val missingOffset = if (pitchCurve.size == LEGACY_CURVE_POINTS) pitchCurve.last() else 0f
+        return copy(
+            semitones = semitones.takeIf { it.isFinite() }?.coerceIn(-24f, 24f) ?: 0f,
+            pitchCurve = List(CURVE_HZ.size) { i ->
+                val offset = pitchCurve.getOrElse(i) { missingOffset }
+                if (offset.isFinite()) offset.coerceIn(-6f, 6f) else 0f
+            },
+        )
     }
 
-    companion object {
-        val CURVE_HZ = listOf(80f, 120f, 180f, 270f, 400f)
-        const val PITCH_CURVE_MARKER = 0x50435431
-        val MALE_TO_FEMALE = LivePitch(12f, Rmvpe.SpeechPitch.FEMALE)
-        val FEMALE_TO_MALE = LivePitch(-12f, Rmvpe.SpeechPitch.MALE)
+    internal fun applyToF0(f0: FloatArray): Pair<LongArray, FloatArray> = Rmvpe.speechF0ToPitch(f0, semitones, pitchCurve)
 
-        fun fromMode(semitones: Float, modeId: Int, pitchCurve: List<Float> = List(CURVE_HZ.size) { 0f }): LivePitch = when (modeId) {
-            MALE_TO_FEMALE.modeId -> MALE_TO_FEMALE.copy(pitchCurve = pitchCurve).normalized()
-            FEMALE_TO_MALE.modeId -> FEMALE_TO_MALE.copy(pitchCurve = pitchCurve).normalized()
-            else -> LivePitch(semitones, pitchCurve = pitchCurve).normalized()
-        }
+    companion object {
+        val CURVE_HZ = Rmvpe.PITCH_CURVE_HZ
+        const val PITCH_CURVE_MARKER = 0x50435431
+        internal const val LEGACY_CURVE_POINTS = 5
     }
 }
 
 enum class PitchCurvePreset(val offsets: List<Float>) {
-    FLAT(listOf(0f, 0f, 0f, 0f, 0f)),
-    SOFT(listOf(2f, 1f, 0f, -1f, -2f)),
-    EXPRESSIVE(listOf(-2f, -1f, 0f, 1f, 2f)),
+    FLAT(List(LivePitch.CURVE_HZ.size) { 0f }),
+    SOFT(listOf(2f, 1f, 0f, -1f, -2f, -2f)),
+    EXPRESSIVE(listOf(-2f, -1f, 0f, 1f, 2f, 2f)),
 }
 
 /**
@@ -2069,9 +2051,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 lastFeatT = tE
                 // f0 已与 phone 逐帧对齐。按相同的清浊音权重混回未检索的特征。
                 val nProt = hub.raw?.let { micmask.core.Protect.applyFlat(phone, it, emb, T, f0, pr) } ?: -1
-                val curveShift = shift.pitchCurve.takeIf { it.any { value -> kotlin.math.abs(value) >= 0.01f } }
-                    ?.let { FloatArray(f0.size) { i -> shift.curveShiftAt(f0[i]) } }
-                val (pitch, pitchf) = Rmvpe.f0ToPitch(f0, shift.semitones, shift.speechPitch, curveShift)
+                val (pitch, pitchf) = shift.applyToF0(f0)
                 lastFeatMs = (System.nanoTime() - t0) / 1_000_000
                 val featMs = lastFeatMs
                 val tQ = System.nanoTime()

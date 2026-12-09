@@ -1229,16 +1229,16 @@ object MicInjector {
         runCatching {
             call(InjectorService.TX_LIVE_SET, {
                 it.writeFloat(pitch.semitones)
-                it.writePitchMode(pitch)
+                it.writeLegacyPitchMode()
                 it.writePitchCurve(pitch)
             }) { }
         }
     }
 
-    private fun Parcel.writePitchMode(pitch: LivePitch) {
-        // 旧注入服务把第一个非零值读成男声→女声，女声→男声的模式放在后面。
-        writeInt(if (pitch.modeId == LivePitch.FEMALE_TO_MALE.modeId) 0 else pitch.modeId)
-        writeInt(pitch.modeId)
+    private fun Parcel.writeLegacyPitchMode() {
+        // 保留两个旧字段的位置，半音数由独立的 float 字段传递。
+        writeInt(0)
+        writeInt(0)
     }
 
     private fun Parcel.writePitchCurve(pitch: LivePitch) {
@@ -1314,7 +1314,7 @@ object MicInjector {
         // 按需占用（2.1.4-alpha.2）：追加在调度诊断之后；旧版 shell 读完调度诊断就停，忽略此字段
         d.writeInt(if (tuneBtLazy) 1 else 0)
         d.writeString(postFx)
-        if (pitch != null) d.writePitchMode(pitch)
+        if (pitch != null) d.writeLegacyPitchMode()
         // 共振峰算法追加在现有字段之后，避免旧服务误读 PostFx / 音高模式。
         d.writeInt(tuneFormantAlgo)
         if (pitch != null) d.writePitchCurve(pitch)

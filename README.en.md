@@ -45,7 +45,7 @@ Get `MicMask-<version>-android-arm64-v8a.apk` from [GitHub Releases](https://git
 1. **Install MicMask**, read and accept the usage notice on first launch, and allow the microphone permission.
 2. **Install and start Shizuku** (on Android 11+ it can be started with Wireless debugging — no computer or root needed), then in MicMask choose "Settings → Run mode → Shizuku Mode" and grant access.
 3. **Get a voice**: add a repository you trust under "Live → Model repository → Manage repositories" and download a voice, or tap "Import model" under "Live → Local voices" to import a `.pth` + `.index`.
-4. **Start**: select a voice, then open Live, pick a pitch preset (such as "Male→Female") or set the semitone shift manually, and tap "Start".
+4. Select a voice, set the baseline in semitones under Live → Smart pitch shift, and tap **Start**.
 5. **Open QQ / WeChat / your game** and talk as usual. Wear headphones and turn on "Live Monitor" to hear your converted voice.
 
 Detailed steps, parameter explanations and troubleshooting are in the **[user manual](docs/manual.md)** (Chinese).

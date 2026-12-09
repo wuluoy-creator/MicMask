@@ -732,23 +732,21 @@ private fun LazyListScope.voicePage(
                 var pitchInput by remember { mutableStateOf(false) }
                 val pitch = st.aiPitch
                 val semitones = pitch.semitones
+                val setSemitones: (Float) -> Unit = { vm.setAiPitch(pitch.copy(semitones = it)) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("音高偏移"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                    Text(if (pitch.speechPitch != null) tr("自适应音高") else tr("{0} 半音", fmtSigned(semitones)),
+                    Text(tr("动态智能变调"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                    Text(tr("{0} 半音", fmtSigned(semitones)),
                         color = Summary, modifier = Modifier.clickable { pitchInput = true })
                 }
-                Slider(value = semitones.coerceIn(-24f, 24f), onValueChange = { vm.setAiPitch(pitch.copy(semitones = snapTo(it, 0.1f), speechPitch = null)) }, valueRange = -24f..24f)
+                Slider(value = semitones.coerceIn(-24f, 24f), onValueChange = { setSemitones(snapTo(it, 0.1f)) }, valueRange = -24f..24f)
                 if (kotlin.math.abs(semitones) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error)
-                if (pitchInput) NumberInputDialog(tr("音高偏移"), tr("半音"), semitones, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setAiPitch(pitch.copy(semitones = it, speechPitch = null)) }
-                SchedChips(listOf(LivePitch.MALE_TO_FEMALE to tr("男声→女声"), LivePitch() to tr("同性别"),
-                    LivePitch.FEMALE_TO_MALE to tr("女声→男声")), pitch, { selected -> vm.setAiPitch(selected.copy(pitchCurve = pitch.pitchCurve)) })
-                Text(tr("音高曲线 · 按原声基频微调"), fontWeight = FontWeight.SemiBold)
+                if (pitchInput) NumberInputDialog(tr("音高偏移"), tr("半音"), semitones, -24f, 24f, 0.1f, { pitchInput = false }, setSemitones)
                 CurveEditor(
                     values = pitch.pitchCurve,
                     minValue = -6f,
                     maxValue = 6f,
                     step = 0.5f,
-                    labels = LivePitch.CURVE_HZ.map { it.toInt().toString() },
+                    labels = LivePitch.CURVE_HZ.map { "${it.toInt()} Hz" },
                     unit = " st",
                     description = tr("音高曲线。横轴为原声基频 Hz，纵轴为音高微调半音。拖动节点调整。"),
                 ) { values -> vm.setAiPitch(pitch.copy(pitchCurve = values)) }
@@ -760,7 +758,7 @@ private fun LazyListScope.voicePage(
                     ),
                     pitch.pitchCurve,
                 ) { values -> vm.setAiPitch(pitch.copy(pitchCurve = values)) }
-                Text(tr("微调叠加在当前音高偏移上，默认平直；可拖动曲线节点或选预设。"), fontSize = 12.sp, color = Summary)
+                Text(tr("滑块设定半音基准，拖动曲线节点微调对应基频的偏移。"), fontSize = 12.sp, color = Summary)
                 Column { GainBody(vm, st.aiGain) }
             }
         }

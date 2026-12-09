@@ -25,7 +25,6 @@ import com.taocrypt.micmask.BuildConfig
 import com.taocrypt.micmask.ModelStore
 import com.taocrypt.micmask.PostFxConfig
 import micmask.core.PostFxSettings
-import micmask.core.Rmvpe
 import com.taocrypt.micmask.writeAtomic
 
 /**
@@ -1562,7 +1561,7 @@ class InjectorService : Binder {
                             if (bl != tuneBtLazy) slog('I', "按需占用 → ${if (bl) "开" else "关"}")
                             tuneBtLazy = bl
                             if (d.dataAvail() >= 4) tunePostFx = PostFxConfig.decode(d.readString())
-                            // 启动 / 校准的音高模式占两个 int，保留读取位置给 readPitch。
+                            // 启动 / 校准仍保留旧音高模式的两个 int，交给 readPitch 跳过。
                             val pitchBytes = if (withPitch) 8 else 0
                             if (d.dataAvail() >= pitchBytes + 4) {
                                 val pos = d.dataPosition()
@@ -1616,11 +1615,7 @@ class InjectorService : Binder {
     private fun calLogic() = com.taocrypt.micmask.RvcTuner.calLogic(defaultPinPlan().pinned)
 
     private fun LivePitch.calibrationTag(): String {
-        val base = when (speechPitch) {
-            Rmvpe.SpeechPitch.FEMALE -> "|pitch=adaptiveFemale"
-            Rmvpe.SpeechPitch.MALE -> "|pitch=adaptiveMale"
-            null -> "|pitch=$semitones"
-        }
+        val base = "|pitch=dynamic:$semitones"
         return if (pitchCurve.any { kotlin.math.abs(it) >= 0.01f }) base + "|curve=" + pitchCurve.joinToString(",") else base
     }
 
@@ -1915,8 +1910,7 @@ class InjectorService : Binder {
     // ------------------------------------------------------------ 实时变声
 
     private fun Parcel.readPitch(semitones: Float): LivePitch {
-        val legacyMode = if (dataAvail() >= 4) readInt() else 0
-        val mode = if (dataAvail() >= 4) readInt() else legacyMode
+        repeat(minOf(dataAvail() / 4, 2)) { readInt() } // 跳过旧音高模式字段。
         var curve: List<Float>? = null
         if (dataAvail() >= 4) {
             val start = dataPosition()
@@ -1926,11 +1920,13 @@ class InjectorService : Binder {
                 (first == LiveRvc.FORMANT_PSOLA || first == LiveRvc.FORMANT_ENV) && dataAvail() >= 4 -> readInt()
                 else -> 0
             }
-            if (marker == LivePitch.PITCH_CURVE_MARKER && dataAvail() >= LivePitch.CURVE_HZ.size * 4) {
-                curve = List(LivePitch.CURVE_HZ.size) { readFloat() }
+            // 音高曲线在 Parcel 末尾，旧版只传前五个节点。
+            val points = minOf(dataAvail() / 4, LivePitch.CURVE_HZ.size)
+            if (marker == LivePitch.PITCH_CURVE_MARKER && points >= LivePitch.LEGACY_CURVE_POINTS) {
+                curve = List(points) { readFloat() }
             } else setDataPosition(start)
         }
-        return LivePitch.fromMode(semitones, mode, curve ?: List(LivePitch.CURVE_HZ.size) { 0f })
+        return LivePitch(semitones, curve.orEmpty()).normalized()
     }
 
     @Volatile private var livePitch = LivePitch()

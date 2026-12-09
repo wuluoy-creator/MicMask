@@ -19,22 +19,18 @@ fun alignF0ToHubert(f0: FloatArray, frames: Int, firstF0Center: Int = 0): FloatA
  * 以及 infer/modules/vc/pipeline.py 里的 f0 -> (pitch, pitchf) 变换。
  */
 object Rmvpe {
-    enum class SpeechPitch(
-        val id: Int,
-        internal val lowHz: Float,
-        internal val highHz: Float,
-        internal val lowKneeHz: Float,
-        internal val highKneeHz: Float,
-    ) {
-        FEMALE(1, 180f, 250f, 50f, 90f),
-        MALE(2, 90f, 150f, 25f, 55f),
-    }
-
     private const val N_CLASS = 360
     private const val CENTS_BASE = 1997.3794084376191
     private const val PAD = 4
 
     private val cents = DoubleArray(N_CLASS) { 20.0 * it + CENTS_BASE }
+
+    val PITCH_CURVE_HZ = listOf(80f, 120f, 180f, 270f, 400f, 800f)
+    private val curveLogHz = PITCH_CURVE_HZ.map { ln(it.toDouble()) }.toDoubleArray()
+    private val logSemitone = ln(2.0) / 12.0
+    private val maxLogCorrection = 2.0 * logSemitone
+    private val pitchMelLo = 1127.0 * ln(1.0 + 50.0 / 700.0)
+    private val pitchMelHi = 1127.0 * ln(1.0 + 1100.0 / 700.0)
 
     /**
      * @param hidden (T, 360) 模型输出的 salience
@@ -111,44 +107,96 @@ object Rmvpe {
      *   m = 1127*ln(1+f0/700); m[m>0] = (m[m>0]-lo)*254/(hi-lo)+1
      *   m[m<=1] = 1; m[m>255] = 255; pitch = rint(m)   // rint 是四舍六入五取偶
      *
-     * @param pitchShift 半音数（f0_up_key），在转换前作用
-     * @param speechPitch 口语预设，稳定基频并压缩变调后的两端音高。null 时按固定半音变调。
+     * @param pitchShift 固定偏移，单位为半音。
      */
-    fun f0ToPitch(
-        f0: FloatArray,
-        pitchShift: Float = 0f,
-        speechPitch: SpeechPitch? = null,
-        framePitchShift: FloatArray? = null,
-    ): Pair<LongArray, FloatArray> {
-        require(framePitchShift == null || framePitchShift.size == f0.size) { "逐帧音高偏移长度与 f0 不一致" }
-        // 逐位对齐 numpy 的 float32 计算（RVC / voice-changer 的 f0 是 float32 数组）：
-        // f*2^(k/12)、1+f/700、log、1127*… 都是 float32；减 lo 那步 numpy 升到 float64 再存回 float32。
-        // jfk 1000 万帧随机测试与 numpy 2.5 结果不一致 1 帧（原 double 版约 7.5e-6）
-        val n = f0.size
-        val pitch = LongArray(n)
-        val pitchf = FloatArray(n)
-        val lo = 1127.0 * ln(1.0 + 50.0 / 700.0)
-        val hi = 1127.0 * ln(1.0 + 1100.0 / 700.0)
+    fun f0ToPitch(f0: FloatArray, pitchShift: Float = 0f): Pair<LongArray, FloatArray> {
         val scale = 2.0.pow(pitchShift / 12.0).toFloat()
-
-        for (i in 0 until n) {
-            val extra = framePitchShift?.get(i)?.let { if (it.isFinite()) it.coerceIn(-6f, 6f) else 0f } ?: 0f
-            val frameScale = if (extra == 0f) scale else scale * 2.0.pow(extra / 12.0).toFloat()
-            val f = if (speechPitch == null) f0[i] * frameScale else adaptSpeechPitch(f0, i, frameScale, speechPitch)
-            pitchf[i] = f
-            val a = 1f + f / 700f
-            var m = 1127f * ln(a.toDouble()).toFloat()
-            if (m > 0f) m = ((m.toDouble() - lo) * 254.0 / (hi - lo) + 1.0).toFloat()
-            if (m <= 1f) m = 1f
-            if (m > 255f) m = 255f
-            pitch[i] = Math.rint(m.toDouble()).toLong()
+        val pitch = LongArray(f0.size)
+        val pitchf = FloatArray(f0.size)
+        for (i in f0.indices) {
+            val hz = f0[i] * scale
+            pitchf[i] = hz
+            pitch[i] = coarsePitch(hz)
         }
         return pitch to pitchf
     }
 
-    private fun adaptSpeechPitch(f0: FloatArray, i: Int, scale: Float, profile: SpeechPitch): Float {
-        var hz = f0[i]
-        if (hz <= 0f) return 0f
+    /** 实时变调合并半音基准、近期 F0 自动修正（±2 半音）和 [PITCH_CURVE_HZ] 各节点的微调。 */
+    fun speechF0ToPitch(
+        f0: FloatArray,
+        pitchShift: Float,
+        pitchCurve: List<Float>,
+    ): Pair<LongArray, FloatArray> {
+        val curve = pitchCurve.takeIf { it.size == curveLogHz.size && it.any { value -> abs(value) >= 0.01f } }
+        val baseLogShift = pitchShift * logSemitone
+        val pitch = LongArray(f0.size)
+        val pitchf = FloatArray(f0.size)
+
+        // 在已有的 F0 窗口内取最近 400ms。共享同一段历史的重叠帧使用同一个局部参考。
+        val window = 40
+        val logHistory = DoubleArray(window) { Double.NaN }
+        var logSum = 0.0
+        var voicedCount = 0
+        var weightedLogSum = 0.0
+        var weightedVoicedCount = 0
+
+        for (i in f0.indices) {
+            val hz = repairSpeechOctave(f0, i)
+            val voiced = if (hz > 0f) 1 else 0
+            val logHz = if (voiced == 1) ln(hz.toDouble()) else 0.0
+            val slot = i % window
+            val expiredLogHz = logHistory[slot]
+            logHistory[slot] = if (voiced == 1) logHz else Double.NaN
+
+            // 三角加权的对数频率平均。旧帧每步减一份权重，清音跳过统计。
+            weightedLogSum += window * logHz - logSum
+            weightedVoicedCount += window * voiced - voicedCount
+            logSum += logHz
+            voicedCount += voiced
+            if (!expiredLogHz.isNaN()) {
+                logSum -= expiredLogHz
+                voicedCount--
+            }
+            if (voiced == 0) {
+                pitch[i] = 1L
+                continue
+            }
+
+            // 曲线和自动修正共用修复后的 F0，只对合成的偏移做一次指数换算。
+            val referenceLogHz = weightedLogSum / weightedVoicedCount
+            val correction = ((referenceLogHz - logHz) * 0.25).coerceIn(-maxLogCorrection, maxLogCorrection)
+            val curveShift = if (curve == null) 0.0 else curveShiftAt(logHz, curve)
+            val shiftedHz = hz * exp(baseLogShift + correction + curveShift * logSemitone).toFloat()
+            pitchf[i] = shiftedHz
+            pitch[i] = coarsePitch(shiftedHz)
+        }
+        return pitch to pitchf
+    }
+
+    private fun curveShiftAt(logHz: Double, curve: List<Float>): Double {
+        if (logHz <= curveLogHz.first()) return curve.first().toDouble()
+        for (i in 1..curveLogHz.lastIndex) {
+            val right = curveLogHz[i]
+            if (logHz <= right) {
+                val left = curveLogHz[i - 1]
+                val fraction = (logHz - left) / (right - left)
+                return curve[i - 1] + (curve[i] - curve[i - 1]) * fraction
+            }
+        }
+        return curve.last().toDouble()
+    }
+
+    private fun coarsePitch(hz: Float): Long {
+        // 沿用 RVC / numpy 的 float32 计算和就近取偶舍入。
+        val a = 1f + hz / 700f
+        var m = 1127f * ln(a.toDouble()).toFloat()
+        if (m > 0f) m = ((m.toDouble() - pitchMelLo) * 254.0 / (pitchMelHi - pitchMelLo) + 1.0).toFloat()
+        return Math.rint(m.coerceIn(1f, 255f).toDouble()).toLong()
+    }
+
+    private fun repairSpeechOctave(f0: FloatArray, i: Int): Float {
+        val hz = f0[i]
+        if (!hz.isFinite() || hz <= 0f) return 0f
 
         // 仅纠正夹在稳定浊音之间的单帧八度误判，保留清音、音节边缘和连续的真实音高变化。
         if (i > 0 && i < f0.lastIndex) {
@@ -156,29 +204,14 @@ object Rmvpe {
             val next = f0[i + 1]
             if (prev > 0f && next > 0f && maxOf(prev, next) <= minOf(prev, next) * 1.12f) {
                 val ratio = hz / ((prev + next) * 0.5f)
-                hz = when (ratio) {
+                return when (ratio) {
                     in 1.8f..2.2f -> hz * 0.5f
                     in 0.45f..0.55f -> hz * 2f
                     else -> hz
                 }
             }
         }
-
-        // 目标区间内保留固定半音的结果。两端从斜率 1 平滑压缩，保持语调起伏。
-        val shifted = hz * scale
-        val adapted = when {
-            shifted < profile.lowHz -> {
-                val d = profile.lowHz - shifted
-                profile.lowHz - d / (1f + d / profile.lowKneeHz)
-            }
-            shifted > profile.highHz -> {
-                val d = shifted - profile.highHz
-                profile.highHz + d / (1f + d / profile.highKneeHz)
-            }
-            else -> shifted
-        }
-        // 极低的人声（如气泡音）可能已低于压缩后的音高，降调预设以原音高为上限。
-        return if (profile == SpeechPitch.MALE) minOf(hz, adapted) else adapted
+        return hz
     }
 
     /**

@@ -31,7 +31,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Five-point draggable curve editor. Existing sliders remain available for precise EQ adjustments. */
+/** Draggable curve editor for pitch and EQ. */
 @Composable
 internal fun CurveEditor(
     values: List<Float>,

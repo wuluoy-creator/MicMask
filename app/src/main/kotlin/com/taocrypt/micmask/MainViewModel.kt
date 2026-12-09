@@ -1012,12 +1012,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadAiSettings() {
         val gain = prefs.getFloat("ai_gain", 0f).coerceIn(GAIN_MIN, GAIN_MAX)
-        val legacyMode = if (prefs.getBoolean("ai_adaptive_female_pitch", false)) LivePitch.MALE_TO_FEMALE.modeId else 0
+        val legacyMode = if (prefs.getBoolean("ai_adaptive_female_pitch", false)) 1 else 0
+        // 没有存过半音值的旧设置用原模式的基准值。
+        val defaultSemitones = when (prefs.getInt("ai_pitch_mode", legacyMode)) {
+            1 -> 12f
+            2 -> -12f
+            else -> 0f
+        }
         val pitchCurve = prefs.getString("ai_pitch_curve", null)?.let { raw -> runCatching {
             val json = org.json.JSONArray(raw)
-            List(LivePitch.CURVE_HZ.size) { i -> json.optDouble(i, 0.0).toFloat() }
-        }.getOrNull() } ?: List(LivePitch.CURVE_HZ.size) { 0f }
-        val pitch = LivePitch.fromMode(prefs.getFloat("ai_semis", 0f), prefs.getInt("ai_pitch_mode", legacyMode), pitchCurve)
+            List(minOf(json.length(), LivePitch.CURVE_HZ.size)) { i -> json.optDouble(i, 0.0).toFloat() }
+        }.getOrNull() }.orEmpty()
+        val pitch = LivePitch(prefs.getFloat("ai_semis", defaultSemitones), pitchCurve).normalized()
         _state.value = _state.value.copy(aiPitch = pitch, aiGain = gain,
             liveMonitor = prefs.getBoolean("monitor", false), aiTier = prefs.getInt("ai_tier", 0), aiGate = migrateGate(),
             aiFeatTh = prefs.getInt("ai_feat_th", 3), aiSynTh = prefs.getInt("ai_syn_th", 4))
@@ -2495,8 +2501,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.aiPitch == normalized) return
         val curveJson = org.json.JSONArray().also { json -> normalized.pitchCurve.forEach { json.put(it.toDouble()) } }.toString()
         prefs.edit().putFloat("ai_semis", normalized.semitones)
-            .putInt("ai_pitch_mode", normalized.modeId).putString("ai_pitch_curve", curveJson)
-            .remove("ai_adaptive_female_pitch").apply()
+            .putString("ai_pitch_curve", curveJson)
+            .remove("ai_pitch_mode").remove("ai_adaptive_female_pitch").apply()
         _state.value = _state.value.copy(aiPitch = normalized)
         com.taocrypt.micmask.inject.MicInjector.setLivePitch(normalized)
     }
