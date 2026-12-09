@@ -1230,6 +1230,7 @@ object MicInjector {
             call(InjectorService.TX_LIVE_SET, {
                 it.writeFloat(pitch.semitones)
                 it.writePitchMode(pitch)
+                it.writePitchCurve(pitch)
             }) { }
         }
     }
@@ -1238,6 +1239,11 @@ object MicInjector {
         // 旧注入服务把第一个非零值读成男声→女声，女声→男声的模式放在后面。
         writeInt(if (pitch.modeId == LivePitch.FEMALE_TO_MALE.modeId) 0 else pitch.modeId)
         writeInt(pitch.modeId)
+    }
+
+    private fun Parcel.writePitchCurve(pitch: LivePitch) {
+        writeInt(LivePitch.PITCH_CURVE_MARKER)
+        pitch.normalized().pitchCurve.forEach { writeFloat(it) }
     }
 
     /** (距上次有声输出 ms, 输出缓冲 ms)；未连接返回 null */
@@ -1311,6 +1317,7 @@ object MicInjector {
         if (pitch != null) d.writePitchMode(pitch)
         // 共振峰算法追加在现有字段之后，避免旧服务误读 PostFx / 音高模式。
         d.writeInt(tuneFormantAlgo)
+        if (pitch != null) d.writePitchCurve(pitch)
     }
     /** 变声中录入声纹门限的进度 / 结果（TX_VP_ENROLL 应答）；state 见 InjectorService.TX_VP_ENROLL */
     class VpEnroll(val state: Int, val sec: Int, val levelDb: Float, val err: Int, val detail: String,

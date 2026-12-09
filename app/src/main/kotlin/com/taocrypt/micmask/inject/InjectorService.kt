@@ -1615,10 +1615,13 @@ class InjectorService : Binder {
     /** 测速口径：平时绑大核的机型用新口径（旧配置没和默认绑大核比较过，作废重测），其余不变 */
     private fun calLogic() = com.taocrypt.micmask.RvcTuner.calLogic(defaultPinPlan().pinned)
 
-    private fun LivePitch.calibrationTag() = when (speechPitch) {
-        Rmvpe.SpeechPitch.FEMALE -> "|pitch=adaptiveFemale"
-        Rmvpe.SpeechPitch.MALE -> "|pitch=adaptiveMale"
-        null -> "|pitch=$semitones"
+    private fun LivePitch.calibrationTag(): String {
+        val base = when (speechPitch) {
+            Rmvpe.SpeechPitch.FEMALE -> "|pitch=adaptiveFemale"
+            Rmvpe.SpeechPitch.MALE -> "|pitch=adaptiveMale"
+            null -> "|pitch=$semitones"
+        }
+        return if (pitchCurve.any { kotlin.math.abs(it) >= 0.01f }) base + "|curve=" + pitchCurve.joinToString(",") else base
     }
 
     private fun calibrate(clear: Boolean, epoch: Long, pitch: LivePitch): String {
@@ -1914,7 +1917,20 @@ class InjectorService : Binder {
     private fun Parcel.readPitch(semitones: Float): LivePitch {
         val legacyMode = if (dataAvail() >= 4) readInt() else 0
         val mode = if (dataAvail() >= 4) readInt() else legacyMode
-        return LivePitch.fromMode(semitones, mode)
+        var curve: List<Float>? = null
+        if (dataAvail() >= 4) {
+            val start = dataPosition()
+            val first = readInt()
+            val marker = when {
+                first == LivePitch.PITCH_CURVE_MARKER -> first
+                (first == LiveRvc.FORMANT_PSOLA || first == LiveRvc.FORMANT_ENV) && dataAvail() >= 4 -> readInt()
+                else -> 0
+            }
+            if (marker == LivePitch.PITCH_CURVE_MARKER && dataAvail() >= LivePitch.CURVE_HZ.size * 4) {
+                curve = List(LivePitch.CURVE_HZ.size) { readFloat() }
+            } else setDataPosition(start)
+        }
+        return LivePitch.fromMode(semitones, mode, curve ?: List(LivePitch.CURVE_HZ.size) { 0f })
     }
 
     @Volatile private var livePitch = LivePitch()

@@ -114,7 +114,13 @@ object Rmvpe {
      * @param pitchShift 半音数（f0_up_key），在转换前作用
      * @param speechPitch 口语预设，稳定基频并压缩变调后的两端音高。null 时按固定半音变调。
      */
-    fun f0ToPitch(f0: FloatArray, pitchShift: Float = 0f, speechPitch: SpeechPitch? = null): Pair<LongArray, FloatArray> {
+    fun f0ToPitch(
+        f0: FloatArray,
+        pitchShift: Float = 0f,
+        speechPitch: SpeechPitch? = null,
+        framePitchShift: FloatArray? = null,
+    ): Pair<LongArray, FloatArray> {
+        require(framePitchShift == null || framePitchShift.size == f0.size) { "逐帧音高偏移长度与 f0 不一致" }
         // 逐位对齐 numpy 的 float32 计算（RVC / voice-changer 的 f0 是 float32 数组）：
         // f*2^(k/12)、1+f/700、log、1127*… 都是 float32；减 lo 那步 numpy 升到 float64 再存回 float32。
         // jfk 1000 万帧随机测试与 numpy 2.5 结果不一致 1 帧（原 double 版约 7.5e-6）
@@ -126,7 +132,9 @@ object Rmvpe {
         val scale = 2.0.pow(pitchShift / 12.0).toFloat()
 
         for (i in 0 until n) {
-            val f = if (speechPitch == null) f0[i] * scale else adaptSpeechPitch(f0, i, scale, speechPitch)
+            val extra = framePitchShift?.get(i)?.let { if (it.isFinite()) it.coerceIn(-6f, 6f) else 0f } ?: 0f
+            val frameScale = if (extra == 0f) scale else scale * 2.0.pow(extra / 12.0).toFloat()
+            val f = if (speechPitch == null) f0[i] * frameScale else adaptSpeechPitch(f0, i, frameScale, speechPitch)
             pitchf[i] = f
             val a = 1f + f / 700f
             var m = 1127f * ln(a.toDouble()).toFloat()

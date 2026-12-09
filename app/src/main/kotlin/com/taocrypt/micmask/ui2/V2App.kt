@@ -4,6 +4,7 @@ import com.taocrypt.micmask.QnnPack
 import com.taocrypt.micmask.tr
 
 import com.taocrypt.micmask.Prefs
+import com.taocrypt.micmask.PitchCurvePreset
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -736,11 +737,30 @@ private fun LazyListScope.voicePage(
                     Text(if (pitch.speechPitch != null) tr("自适应音高") else tr("{0} 半音", fmtSigned(semitones)),
                         color = Summary, modifier = Modifier.clickable { pitchInput = true })
                 }
-                Slider(value = semitones.coerceIn(-24f, 24f), onValueChange = { vm.setAiPitch(LivePitch(snapTo(it, 0.1f))) }, valueRange = -24f..24f)
+                Slider(value = semitones.coerceIn(-24f, 24f), onValueChange = { vm.setAiPitch(pitch.copy(semitones = snapTo(it, 0.1f), speechPitch = null)) }, valueRange = -24f..24f)
                 if (kotlin.math.abs(semitones) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error)
-                if (pitchInput) NumberInputDialog(tr("音高偏移"), tr("半音"), semitones, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setAiPitch(LivePitch(it)) }
+                if (pitchInput) NumberInputDialog(tr("音高偏移"), tr("半音"), semitones, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setAiPitch(pitch.copy(semitones = it, speechPitch = null)) }
                 SchedChips(listOf(LivePitch.MALE_TO_FEMALE to tr("男声→女声"), LivePitch() to tr("同性别"),
-                    LivePitch.FEMALE_TO_MALE to tr("女声→男声")), pitch, vm::setAiPitch)
+                    LivePitch.FEMALE_TO_MALE to tr("女声→男声")), pitch, { selected -> vm.setAiPitch(selected.copy(pitchCurve = pitch.pitchCurve)) })
+                Text(tr("音高曲线 · 按原声基频微调"), fontWeight = FontWeight.SemiBold)
+                CurveEditor(
+                    values = pitch.pitchCurve,
+                    minValue = -6f,
+                    maxValue = 6f,
+                    step = 0.5f,
+                    labels = LivePitch.CURVE_HZ.map { it.toInt().toString() },
+                    unit = " st",
+                    description = tr("音高曲线。横轴为原声基频 Hz，纵轴为音高微调半音。拖动节点调整。"),
+                ) { values -> vm.setAiPitch(pitch.copy(pitchCurve = values)) }
+                SchedChips(
+                    listOf(
+                        PitchCurvePreset.FLAT.offsets to tr("平直"),
+                        PitchCurvePreset.SOFT.offsets to tr("柔和"),
+                        PitchCurvePreset.EXPRESSIVE.offsets to tr("起伏增强"),
+                    ),
+                    pitch.pitchCurve,
+                ) { values -> vm.setAiPitch(pitch.copy(pitchCurve = values)) }
+                Text(tr("微调叠加在当前音高偏移上，默认平直；可拖动曲线节点或选预设。"), fontSize = 12.sp, color = Summary)
                 Column { GainBody(vm, st.aiGain) }
             }
         }
@@ -870,6 +890,7 @@ private fun SoundQualitySettings(vm: MainViewModel, st: UiState) {
                 summary = tr("对变声后的声音再降一次噪，去掉合成出来的嘶声。可能让声音略发闷。实验功能，默认关"))
         }
     }
+    SettingsGroup(tr("输出音色"), modifier = Modifier) { PostFxPreferences(vm) }
     SettingsGroup(tr("模型导入"), modifier = Modifier) {
         Column(Modifier.padding(bottom = 12.dp)) {
             // 导入 .index 时保留多少条检索向量：1 万（默认，与旧版一致）/ 3 万 / 全部（按本机内存自动限制）

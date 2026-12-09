@@ -53,6 +53,17 @@ internal fun PostFxPreferences(fx: PostFxSettings, summary: String, update: ((Po
         selectedIndex = fx.eqPreset?.ordinal ?: presets.size,
         onSelectedIndexChange = { i -> presets.getOrNull(i)?.let { preset -> update { it.withPreset(preset) } } },
     )
+    Text(tr("音色 EQ 曲线 · 拖动节点调节"), Modifier.padding(horizontal = 16.dp, vertical = 6.dp), fontSize = 13.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+    CurveEditor(
+        values = fx.eqGains,
+        minValue = -12f,
+        maxValue = 12f,
+        step = 0.5f,
+        labels = PostFxPreset.frequencies.map { if (it < 1000) "$it" else "${it / 1000}k" },
+        unit = " dB",
+        description = tr("五段均衡器曲线。横轴为频率，纵轴为增益。拖动节点调整。"),
+        modifier = Modifier.padding(horizontal = 16.dp),
+    ) { gains -> update { it.copy(eqPreset = null, eqGains = gains) } }
     PostFxPreset.frequencies.forEachIndexed { band, hz ->
         val title = if (hz < 1000) "$hz Hz" else "${hz / 1000} kHz"
         PostFxSlider(title, fx.eqGains[band], -12f..12f, 0.5f, "%+.1f dB") { gain ->

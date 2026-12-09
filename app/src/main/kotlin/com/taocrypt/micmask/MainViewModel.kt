@@ -1013,7 +1013,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun loadAiSettings() {
         val gain = prefs.getFloat("ai_gain", 0f).coerceIn(GAIN_MIN, GAIN_MAX)
         val legacyMode = if (prefs.getBoolean("ai_adaptive_female_pitch", false)) LivePitch.MALE_TO_FEMALE.modeId else 0
-        val pitch = LivePitch.fromMode(prefs.getFloat("ai_semis", 0f), prefs.getInt("ai_pitch_mode", legacyMode))
+        val pitchCurve = prefs.getString("ai_pitch_curve", null)?.let { raw -> runCatching {
+            val json = org.json.JSONArray(raw)
+            List(LivePitch.CURVE_HZ.size) { i -> json.optDouble(i, 0.0).toFloat() }
+        }.getOrNull() } ?: List(LivePitch.CURVE_HZ.size) { 0f }
+        val pitch = LivePitch.fromMode(prefs.getFloat("ai_semis", 0f), prefs.getInt("ai_pitch_mode", legacyMode), pitchCurve)
         _state.value = _state.value.copy(aiPitch = pitch, aiGain = gain,
             liveMonitor = prefs.getBoolean("monitor", false), aiTier = prefs.getInt("ai_tier", 0), aiGate = migrateGate(),
             aiFeatTh = prefs.getInt("ai_feat_th", 3), aiSynTh = prefs.getInt("ai_syn_th", 4))
@@ -2485,13 +2489,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** AI 变声的音高偏移，实时经 Binder 同步给推理引擎。 */
+    /** AI 变声的全局音高和基频映射曲线，实时经 Binder 同步给推理引擎。 */
     fun setAiPitch(pitch: LivePitch) {
-        if (_state.value.aiPitch == pitch) return
-        prefs.edit().putFloat("ai_semis", pitch.semitones)
-            .putInt("ai_pitch_mode", pitch.modeId).remove("ai_adaptive_female_pitch").apply()
-        _state.value = _state.value.copy(aiPitch = pitch)
-        com.taocrypt.micmask.inject.MicInjector.setLivePitch(pitch)
+        val normalized = pitch.normalized()
+        if (_state.value.aiPitch == normalized) return
+        val curveJson = org.json.JSONArray().also { json -> normalized.pitchCurve.forEach { json.put(it.toDouble()) } }.toString()
+        prefs.edit().putFloat("ai_semis", normalized.semitones)
+            .putInt("ai_pitch_mode", normalized.modeId).putString("ai_pitch_curve", curveJson)
+            .remove("ai_adaptive_female_pitch").apply()
+        _state.value = _state.value.copy(aiPitch = normalized)
+        com.taocrypt.micmask.inject.MicInjector.setLivePitch(normalized)
     }
 
     /** latency-help：「延迟太高？」自检（阻塞约 0.6 s，在 IO 线程调） */
