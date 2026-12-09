@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 import shutil
 import urllib.request
+import wave
 
+import numpy as np
 import onnx
+import onnxruntime as ort
 import torch
-from onnx import TensorProto, helper, numpy_helper
 from transformers import HubertConfig, HubertModel
 
 REVISION = "1be9d36ece685661920e1a7cb36eb0437c1e5581"
@@ -48,30 +50,37 @@ class RvcHubert(HubertModel):
         return out.last_hidden_state, self.final_proj(out.hidden_states[9])
 
 
-def convert_fp16(reference):
-    # Store the weights in FP16 and let ORT fold these Casts once at load.
-    # FP32 compute avoids per-frame casts and drift in the feature extractor.
-    model = onnx.load(reference)
-    weights = []
-    casts = []
-    for initializer in model.graph.initializer:
-        if initializer.data_type != TensorProto.FLOAT:
-            weights.append(initializer)
-            continue
-        name = initializer.name + "_stored_fp16"
-        weights.append(numpy_helper.from_array(numpy_helper.to_array(initializer).astype("float16"), name))
-        casts.append(helper.make_node("Cast", [name], [initializer.name], to=TensorProto.FLOAT))
-    del model.graph.initializer[:]
-    model.graph.initializer.extend(weights)
-    nodes = casts + list(model.graph.node)
-    del model.graph.node[:]
-    model.graph.node.extend(nodes)
-    return model
+def verify_export(model, candidate):
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    session = ort.InferenceSession(str(candidate), options, providers=["CPUExecutionProvider"])
+    outputs = {"feat": 768, "feat9": 256}
+    speech_path = Path(__file__).resolve().parents[1] / "core/src/main/resources/micmask/bench-speech.wav"
+    with wave.open(str(speech_path), "rb") as speech:
+        if (speech.getnchannels(), speech.getsampwidth(), speech.getframerate()) != (1, 2, 48000):
+            raise ValueError("Expected mono 48 kHz PCM16 benchmark speech")
+        samples = np.frombuffer(speech.readframes(speech.getnframes()), dtype="<i2")
+    waveform = samples.reshape(-1, 3).mean(axis=1).astype(np.float32) / 32768
+    for length in (8000, 16320, 32000):
+        start = (waveform.size - length) // 2
+        source = waveform[None, start:start + length].copy()
+        with torch.inference_mode():
+            expected = model(torch.from_numpy(source))
+        actual = session.run(list(outputs), {"source": source})
+        for (name, width), ref, out in zip(outputs.items(), expected, actual):
+            shape = (1, (length - 400) // 320 + 1, width)
+            if out.shape != shape or out.dtype != np.float32 or not np.isfinite(out).all():
+                raise ValueError(f"Invalid {name} output for {length} samples, expected FP32 {shape}")
+            ref = ref.numpy()
+            relative_error = np.linalg.norm(out - ref) / max(np.linalg.norm(ref), 1e-6)
+            if not np.isfinite(relative_error) or relative_error > 0.001:
+                raise ValueError(f"{name} drift for {length} samples: {relative_error:.3%}, limit 0.1%")
+            print(f"{name} @ {length} samples: relative L2 error {relative_error:.3%}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("model_assets/hubert_fp16.onnx"))
+    parser.add_argument("--output", type=Path, default=Path("model_assets/hubert_fp32.onnx"))
     parser.add_argument("--work", type=Path, default=Path("build/hubert-export"))
     args = parser.parse_args()
     args.work.mkdir(parents=True, exist_ok=True)
@@ -81,18 +90,15 @@ def main():
     torch.set_num_threads(2)
     model = RvcHubert(config).eval()
     model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
-    reference = args.work / "hubert_fp32.onnx"
-    with torch.inference_mode():
-        torch.onnx.export(model, (torch.zeros(1, 16320),), reference, dynamo=False, opset_version=17,
-                          input_names=["source"], output_names=["feat", "feat9"],
-                          dynamic_axes={"source": {1: "T"}, "feat": {1: "frames"}, "feat9": {1: "frames"}})
-    del model
-    model16 = convert_fp16(reference)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_suffix(".part")
     try:
-        onnx.save(model16, temporary)
+        with torch.inference_mode():
+            torch.onnx.export(model, (torch.zeros(1, 16320),), temporary, dynamo=False, opset_version=17,
+                              input_names=["source"], output_names=["feat", "feat9"],
+                              dynamic_axes={"source": {1: "T"}, "feat": {1: "frames"}, "feat9": {1: "frames"}})
         onnx.checker.check_model(temporary, full_check=True)
+        verify_export(model, temporary)
         temporary.replace(args.output)
     finally:
         temporary.unlink(missing_ok=True)

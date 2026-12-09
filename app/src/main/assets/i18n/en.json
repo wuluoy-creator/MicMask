@@ -276,7 +276,7 @@
   "内存": "Memory",
   "内存 %.1f/%.1fG": "RAM %.1f/%.1fG",
   "内容缩放 {0}%": "Content scale {0}%",
-  "内置 HuBERT（FP16）": "Built-in HuBERT (FP16)",
+  "内置 HuBERT（FP32）": "Built-in HuBERT (FP32)",
   "内置 RMVPE（INT8）": "Built-in RMVPE (INT8)",
   "准备": "Preparing",
   "准备下载…": "Preparing download…",

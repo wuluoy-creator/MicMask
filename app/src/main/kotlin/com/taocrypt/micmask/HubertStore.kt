@@ -14,7 +14,7 @@ enum class HubertSource { BUILTIN, CUSTOM, LEGACY }
 
 internal object HubertStore {
     const val PREF = "hubert_source"
-    private const val BUNDLED_FILE = "hubert_fp16.onnx"
+    private const val BUNDLED_FILE = "hubert_fp32.onnx"
     private const val ASSET = "hubert/$BUNDLED_FILE"
 
     private fun directory(ctx: Context) = File(ctx.noBackupFilesDir, "hubert")
@@ -34,11 +34,25 @@ internal object HubertStore {
 
     fun selected(ctx: Context): File? = file(ctx, source(ctx))
 
+    /** Resolve on the worker thread before starting inference. */
+    fun prepareSelected(ctx: Context, onCopy: () -> Unit = {}): File? {
+        val source = source(ctx)
+        if (source == HubertSource.BUILTIN) prepareBundled(ctx, onCopy)
+        return file(ctx, source)
+    }
+
     fun hasBundled(ctx: Context) = bundledModelSize(ctx, ASSET) > 1024
 
     @Synchronized
-    fun prepareBundled(ctx: Context, onCopy: () -> Unit = {}): Boolean =
-        prepareBundledModel(ctx, ASSET, bundled(ctx), onCopy)
+    fun prepareBundled(ctx: Context, onCopy: () -> Unit = {}): Boolean {
+        val target = bundled(ctx)
+        val copied = prepareBundledModel(ctx, ASSET, target, onCopy)
+        if (target.isFile && target.length() > 1024) {
+            File(target.parentFile, "hubert_fp16.onnx").delete()
+            File(target.parentFile, "hubert_fp16.onnx.sha256").delete()
+        }
+        return copied
+    }
 
     fun installCustom(ctx: Context, uri: Uri, onValidate: () -> Unit) =
         installFeatureModel(ctx, uri, custom(ctx)) { file -> onValidate(); checkModel(file) }

@@ -80,6 +80,7 @@ fun main(args: Array<String>) {
     var indexFile: File? = File("C:/Users/21264/WorkBuddy/2026-09-28-10-31-09/tools/android_ref/index_mobile.bin")
     var useRefRnd = true
     var indexRate = 0.3f
+    var indexProbes = 1
     var skipNetG = false
 
     var i = 0
@@ -91,6 +92,7 @@ fun main(args: Array<String>) {
             "--index" -> indexFile = File(args[++i])
             "--no-index" -> indexFile = null
             "--index-rate" -> indexRate = args[++i].toFloat()
+            "--index-probes" -> indexProbes = args[++i].toInt().also { require(it > 0) }
             "--random-rnd" -> useRefRnd = false
             "--skip-netg" -> skipNetG = true
             else -> error("未知参数 ${args[i]}")
@@ -102,7 +104,7 @@ fun main(args: Array<String>) {
     say("=== Kotlin 管线 vs Python 基准 逐级对齐 ===")
     say("ref    = $refDir")
     say("models = $modelsDir")
-    say("index  = ${indexFile ?: "(不用)"}  rate=$indexRate")
+    say("index  = ${indexFile ?: "(不用)"}  rate=$indexRate  nprobe=$indexProbes")
     say("rnd    = ${if (useRefRnd) "复用基准噪声(可做逐位比对)" else "随机"}")
 
     val manifest = ConcurrentHashMap<String, Pair<String, IntArray>>()
@@ -159,6 +161,7 @@ fun main(args: Array<String>) {
         sid = 0,
         overlapFrames = 64,
         topK = 8,
+        indexProbes = indexProbes,
         seed = 1234L,
         captureDebug = true,
     )

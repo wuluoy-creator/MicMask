@@ -75,7 +75,7 @@ mobile-rvc 的解码器结构又移植自 RVC（mobile-rvc 的 THIRD_PARTY_NOTIC
 
 ### 内置 RVC HuBERT（MIT）
 
-默认 APK 中的 `assets/hubert/hubert_fp16.onnx` 由 `tools/export_hubert.py` 从 RVC WebUI 发布的 `hubert_base` 导出，保留 FP32 波形和特征接口。上游模型仓库标注 MIT 许可，APK 中的 `assets/hubert/LICENSE.txt` 附有 RVC MIT 许可。
+默认 APK 中的 `assets/hubert/hubert_fp32.onnx` 由 `tools/export_hubert.py` 从 RVC WebUI 发布的 `hubert_base` 导出，保留 FP32 波形和特征接口。上游模型仓库标注 MIT 许可，APK 中的 `assets/hubert/LICENSE.txt` 附有 RVC MIT 许可。
 
 - 上游修订 `1be9d36ece685661920e1a7cb36eb0437c1e5581`。 [RVC WebUI HuBERT](https://huggingface.co/lj1995/VoiceConversionWebUI/tree/1be9d36ece685661920e1a7cb36eb0437c1e5581/hubert_base)
 - `pytorch_model.bin` 的 SHA-256 为 `cc8c20f4b90a520757260197a3ff2505705a7adbd20ad9eeaa4e1a9b38442ef5`。

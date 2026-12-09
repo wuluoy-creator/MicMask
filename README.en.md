@@ -74,7 +74,7 @@ More in the manual's [FAQ and troubleshooting](docs/manual.md#常见问题与排
 
 MicMask **does not ship any voice models**. Enter a repository address under "Live → Model repository → Manage repositories" (a models.json link, or a GitHub or CNB repository), or import a local model under Live → Local voices. Only use your own voice or models you are authorized to use.
 
-The standard APK includes a roughly 181 MiB RVC HuBERT for v1 and v2 voices and a 94 MiB INT8 RMVPE for pitch extraction. The CPU expands HuBERT’s FP16 weights to FP32 at load time. First launch extracts the base models. Live injection keeps another copy of the selected models in its working directory.
+The standard APK includes a roughly 360 MiB RVC HuBERT for v1 and v2 voices and a 94 MiB INT8 RMVPE for pitch extraction. HuBERT stores its weights and runs CPU inference in FP32. First launch extracts the base models. Live injection keeps another copy of the selected models in its working directory.
 
 Under **Live → Inference backend**, import a custom ONNX for HuBERT or RMVPE, or switch each back to the bundled model. An installed legacy INT8 HuBERT can also be selected. Live, record-and-play, and file voice changing use the selected models the next time they load.
 
@@ -96,13 +96,13 @@ Use Python 3.12 to export HuBERT and fetch the verified RMVPE file before buildi
 
 ```sh
 python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
-python -m pip install transformers==4.49.0 onnx==1.20.1
+python -m pip install transformers==4.49.0 onnx==1.20.1 onnxruntime==1.24.4
 python tools/export_hubert.py
 python tools/fetch_rmvpe.py
 ./gradlew :app:assembleDebug
 ```
 
-The scripts prepare `model_assets/hubert_fp16.onnx` and `model_assets/rmvpe_q8.onnx`. GitHub Actions runs the same scripts. `-PbundleModels=true` also packages models from `model_assets/models/`.
+The scripts prepare `model_assets/hubert_fp32.onnx` and `model_assets/rmvpe_q8.onnx`. GitHub Actions runs the same scripts. `-PbundleModels=true` also packages models from `model_assets/models/`.
 
 Requires JDK 17 and the Android SDK (compileSdk 37). Release signing is passed in with `-PsigningProps=signing.properties` (storeFile / storePassword / keyAlias / keyPassword); never commit signing files.
 

@@ -9,7 +9,7 @@ import kotlin.math.max
 
 /**
  * 把 faiss IndexIVFFlat 导出成移动端可直接加载的结构，并在 Kotlin 侧复现
- * nprobe=1 / k=8 的检索语义（与 RVC 的 feature retrieval 完全一致）。
+ * 默认检索最近的 1 个倒排表，取距离最小的 8 个向量。
  *
  * 文件格式（小端）：
  *   char[8]  "ATRIIDX1"
@@ -47,105 +47,106 @@ class FaissIvfIndex private constructor(
 
     class Result(val distances: FloatArray, val indices: IntArray)
 
-    /**
-     * 复刻 faiss 的 IVFFlat 检索：
-     *  1. 对 256 个聚类中心做 L2² 最近邻，取 argmin（nprobe=1 只看 1 个倒排表）
-     *  2. 扫该表，取 k 个 L2² 最小的
-     * 表内不足 k 个时用 (-1, +inf) 补齐，语义与 faiss 的堆初始化一致。
-     */
-    fun search(query: FloatArray, k: Int = 8): Result {
-        require(query.size == d)
-        val qNorm = FloatArray(1)
-        var qs = 0f
-        for (i in 0 until d) { val v = query[i]; qs += v * v }
-        qNorm[0] = qs
+    private class SearchBuffers(k: Int, probes: Int) {
+        val lists = IntArray(probes)
+        val listDistances = FloatArray(probes)
+        val indices = IntArray(k)
+        val distances = FloatArray(k)
+    }
 
-        // --- 1. 找最近的倒排表 ---
-        var bestList = 0
-        var bestDist = Float.MAX_VALUE
+    private fun buffers(k: Int, probes: Int): SearchBuffers {
+        require(k > 0 && probes > 0)
+        return SearchBuffers(k, minOf(probes, nlist))
+    }
+
+    fun search(query: FloatArray, k: Int = 8, probes: Int = 1): Result {
+        require(query.size == d)
+        val scratch = buffers(k, probes)
+        searchInto(query, 0, scratch)
+        return Result(scratch.distances, scratch.indices)
+    }
+
+    private fun searchInto(query: FloatArray, offset: Int, scratch: SearchBuffers) {
+        var qs = 0f
+        for (j in 0 until d) { val v = query[offset + j]; qs += v * v }
+        scratch.listDistances.fill(Float.MAX_VALUE)
+        scratch.lists.fill(-1)
         for (li in 0 until nlist) {
             val cOff = li * d
             var dot = 0f
-            for (j in 0 until d) dot += query[j] * centroids[cOff + j]
-            val dist = qs - 2f * dot + centNormSq[li]
-            if (dist < bestDist) { bestDist = dist; bestList = li }
+            for (j in 0 until d) dot += query[offset + j] * centroids[cOff + j]
+            insert(scratch.listDistances, scratch.lists, qs - 2f * dot + centNormSq[li], li)
         }
 
-        // --- 2. 扫表取 top-k ---
-        val from = starts[bestList]
-        val to = starts[bestList + 1]
-        val cnt = to - from
-        val dists = FloatArray(k) { Float.MAX_VALUE }
-        val idxs = IntArray(k) { -1 }
-        var filled = 0
-
-        for (slot in from until to) {
-            val vid = ids[slot]
-            val vOff = vid * d
-            var dot = 0f
-            for (j in 0 until d) dot += query[j] * vectors[vOff + j]
-            val dist = qs - 2f * dot + vecNormSq[vid]
-
-            if (filled < k) {
-                dists[filled] = dist
-                idxs[filled] = vid
-                filled++
-                if (filled == k) {
-                    // 插入排序一次
-                    for (a in 1 until k) {
-                        val dv = dists[a]; val iv = idxs[a]
-                        var b = a - 1
-                        while (b >= 0 && dists[b] > dv) { dists[b + 1] = dists[b]; idxs[b + 1] = idxs[b]; b-- }
-                        dists[b + 1] = dv; idxs[b + 1] = iv
-                    }
-                }
-            } else if (dist < dists[k - 1]) {
-                dists[k - 1] = dist
-                idxs[k - 1] = vid
-                var b = k - 2
-                while (b >= 0 && dists[b] > dists[b + 1]) {
-                    val td = dists[b]; dists[b] = dists[b + 1]; dists[b + 1] = td
-                    val ti = idxs[b]; idxs[b] = idxs[b + 1]; idxs[b + 1] = ti
-                    b--
-                }
+        scratch.distances.fill(Float.MAX_VALUE)
+        scratch.indices.fill(-1)
+        for (li in scratch.lists) {
+            if (li < 0) break
+            for (slot in starts[li] until starts[li + 1]) {
+                val vid = ids[slot]
+                val vOff = vid * d
+                var dot = 0f
+                for (j in 0 until d) dot += query[offset + j] * vectors[vOff + j]
+                insert(scratch.distances, scratch.indices, qs - 2f * dot + vecNormSq[vid], vid)
             }
         }
-        return Result(dists, idxs)
     }
 
-    /**
-     * RVC 的复现：k=8 加权平均后与原始特征按 indexRate 混合。
-     * numpy 的 `big_npy[ix]` 在 ix=-1 时会取最后一行，这里保持一致。
-     * @return 混合后的特征 (T, d)
-     */
-    fun mix(feats: Array<FloatArray>, indexRate: Float, k: Int = 8): Array<FloatArray> {
-        val t = feats.size
-        val out = Array(t) { FloatArray(d) }
-        val w = FloatArray(k)
-        val blended = FloatArray(d)
-
-        for (f in 0 until t) {
-            val r = search(feats[f], k)
-            var wsum = 0.0
-            for (i in 0 until k) {
-                // weight = (1/score)^2
-                val s = max(r.distances[i], 1e-12f).toDouble()
-                val inv = 1.0 / s
-                w[i] = (inv * inv).toFloat()
-                wsum += w[i]
-            }
-            java.util.Arrays.fill(blended, 0f)
-            for (i in 0 until k) {
-                val wi = (w[i] / wsum).toFloat()
-                val vi = if (r.indices[i] < 0) ntotal - 1 else r.indices[i]
-                val vOff = vi * d
-                for (j in 0 until d) blended[j] += vectors[vOff + j] * wi
-            }
-            val src = feats[f]
-            val dst = out[f]
-            for (j in 0 until d) dst[j] = blended[j] * indexRate + (1f - indexRate) * src[j]
+    private fun insert(distances: FloatArray, indices: IntArray, distance: Float, id: Int) {
+        var i = distances.lastIndex
+        if (!(distance < distances[i])) return
+        while (i > 0 && distance < distances[i - 1]) {
+            distances[i] = distances[i - 1]
+            indices[i] = indices[i - 1]
+            i--
         }
+        distances[i] = distance
+        indices[i] = id
+    }
+
+    /** L2² inverse-square weighted average, blended with the original HuBERT row. */
+    fun mix(feats: Array<FloatArray>, indexRate: Float, k: Int = 8, probes: Int = 1): Array<FloatArray> {
+        if (indexRate == 0f) return feats
+        val scratch = buffers(k, probes)
+        val weights = FloatArray(k)
+        return Array(feats.size) { i ->
+            val src = feats[i]
+            require(src.size == d)
+            FloatArray(d).also { dst -> mixFrame(src, 0, dst, 0, indexRate, scratch, weights) }
+        }
+    }
+
+    /** Search contiguous HuBERT output without constructing a separate array for each row. */
+    fun mixFlat(feats: FloatArray, indexRate: Float): FloatArray {
+        require(feats.size % d == 0)
+        if (indexRate == 0f) return feats
+        val scratch = buffers(k = 8, probes = 1)
+        val weights = FloatArray(8)
+        val out = FloatArray(feats.size)
+        for (offset in feats.indices step d) mixFrame(feats, offset, out, offset, indexRate, scratch, weights)
         return out
+    }
+
+    private fun mixFrame(src: FloatArray, from: Int, dst: FloatArray, to: Int, indexRate: Float,
+                         scratch: SearchBuffers, weights: FloatArray) {
+        searchInto(src, from, scratch)
+        var count = 0
+        var weightSum = 0.0
+        while (count < weights.size && scratch.indices[count] >= 0) {
+            val inv = 1.0 / max(scratch.distances[count], 1e-12f).toDouble()
+            weights[count] = (inv * inv).toFloat()
+            weightSum += weights[count++]
+        }
+        if (count == 0) {
+            src.copyInto(dst, to, from, from + d)
+            return
+        }
+        for (i in 0 until count) {
+            val weight = (weights[i] / weightSum).toFloat()
+            val vOff = scratch.indices[i] * d
+            for (j in 0 until d) dst[to + j] += vectors[vOff + j] * weight
+        }
+        for (j in 0 until d) dst[to + j] = dst[to + j] * indexRate + (1f - indexRate) * src[from + j]
     }
 
     companion object {

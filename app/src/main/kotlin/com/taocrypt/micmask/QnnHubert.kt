@@ -12,11 +12,12 @@ import java.io.OutputStream
 import java.nio.FloatBuffer
 
 /**
- * HuBERT 上骁龙 NPU。内置 FP16 权重图固定输入长度后直接由 ORT 折叠常量，再整图交给 HTP。
+ * HuBERT 上骁龙 NPU。内置浮点权重图固定输入长度后由 ORT 折叠形状常量，再以 FP16 精度交给 HTP。
  * 兼容版 INT8 的动态量化链改写成 MatMul 和按列反量化权重，再交给 HTP。
  */
 object QnnHubert {
     const val CHECK_COS = 0.97
+    private const val CHECK_RULE = 2
 
     // ---------- 极简 protobuf 读写（只处理用到的字段，其余原样拷贝） ----------
     private class Field(val num: Int, val wire: Int, val start: Int, val end: Int, val vStart: Int, val vEnd: Int)
@@ -182,12 +183,12 @@ object QnnHubert {
         "QNN 分区 $ep 个，CPU 节点 ${ops.values.sum()} 个${if (ops.isNotEmpty()) "（" + ops.entries.sortedByDescending { it.value }.take(8).joinToString(" ") { "${it.key}×${it.value}" } + "）" else ""}"
     }.getOrElse { "读取失败：${it.javaClass.simpleName}" }
 
-    /** 内置版传入用于校验两个输出头的人声，两个头共用同一份整图缓存。 */
-    fun open(env: OrtEnvironment, dir: File, src: File, n: Int, ref: OrtSession, outName: String,
-             fp16Probe: FloatArray? = null): OrtSession? {
+    /** 两种后端都用内置人声校验。FP16 图须通过两个输出头的检查。 */
+    fun open(env: OrtEnvironment, dir: File, src: File, ref: OrtSession, outName: String,
+             speech: FloatArray, fp16: Boolean): OrtSession? {
+        val n = speech.size
         val arch = QnnPack.deviceArch() ?: return null
         knownBad(src)?.let { L.w("NPU HuBERT：本机不支持（之前判定：$it），跳过，用 CPU"); return null }
-        val fp16 = fp16Probe != null
         val variant = if (fp16) "fp16_${env.version}" else outName
         val base = File(src.parentFile, "${src.nameWithoutExtension}.qnn${n}_${arch}_${QnnPack.VERSION}_${fingerprint(src)}_$variant")
         val ctx = File(base.path + ".ctx.onnx"); val meta = File(base.path + ".json")
@@ -230,21 +231,18 @@ object QnnHubert {
             L.e("NPU HuBERT：从缓存加载失败，删缓存下次重建", e); ctx.delete(); return null
         }
         L.i("NPU HuBERT：加载 ${(System.nanoTime() - t1) / 1_000_000}ms${if (genMs > 0) " · 首次编译 ${genMs}ms" else ""}")
-        if (compiling || validated != true) {
+        if (compiling || validated != true || verdict?.optInt("rule") != CHECK_RULE) {
             val cos = runCatching {
-                val x = fp16Probe ?: FloatArray(n) { i ->
-                    (kotlin.math.sin(i * 0.031) * 0.3 + kotlin.math.sin(i * 0.0071) * 0.2 + (Math.random() - 0.5) * 0.05).toFloat()
-                }
                 val heads = if (fp16) listOf("feat9", "feat") else listOf(outName)
                 heads.associateWith { head ->
                     if (fp16) check(head in ref.outputNames && head in s.outputNames) { "HuBERT 缺少 $head 输出" }
-                    val a = run(env, ref, x, head)
-                    val b = run(env, s, x, head)
-                    if (fp16) {
-                        val frames = (n - 400) / 320 + 1
-                        val width = if (head == "feat9") 256 else 768
-                        check(a.size == frames && b.size == frames &&
-                            (a.asSequence() + b.asSequence()).all { it.size == width && it.all(Float::isFinite) }) { "HuBERT $head 输出无效" }
+                    val a = run(env, ref, speech, head)
+                    val b = run(env, s, speech, head)
+                    val frames = (n - 400) / 320 + 1
+                    val width = if (head == "feat9") 256 else 768
+                    check(a.size == frames && b.size == frames &&
+                        (a.asSequence() + b.asSequence()).all { it.size == width && it.all(Float::isFinite) }) {
+                        "HuBERT $head 输出无效"
                     }
                     meanCosine(a, b)
                 }
@@ -258,7 +256,11 @@ object QnnHubert {
                 "$head ${"%.4f".format(value)}"
             } + "（阈值 $CHECK_COS）"
             L.i("NPU HuBERT 校验：$why → ${if (ok) "通过" else "不通过"}")
-            runCatching { writeAtomic(meta) { it.writeText(org.json.JSONObject().put("ok", ok).put("why", why).toString()) } }
+            runCatching {
+                writeAtomic(meta) {
+                    it.writeText(org.json.JSONObject().put("ok", ok).put("why", why).put("rule", CHECK_RULE).toString())
+                }
+            }
             if (!ok) { s.close(); ctx.delete(); return null }
         }
         return s
@@ -298,7 +300,7 @@ object QnnHubert {
     }
 
     private fun opts(dir: File, gen: File?, n: Int, fp16: Boolean) = OrtSession.SessionOptions().apply {
-        // 固定 T 后，BASIC_OPT 会在 QNN 分区前折叠形状运算和 FP16 权重 Cast。
+        // 固定 T 后，BASIC_OPT 会在 QNN 分区前折叠形状运算。
         setOptimizationLevel(if (fp16) OrtSession.SessionOptions.OptLevel.BASIC_OPT else OrtSession.SessionOptions.OptLevel.ALL_OPT)
         setIntraOpNumThreads(2)
         setInterOpNumThreads(1)

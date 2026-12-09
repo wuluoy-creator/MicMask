@@ -8,7 +8,9 @@ import java.nio.FloatBuffer
 import java.nio.LongBuffer
 import java.util.Random
 import java.util.concurrent.Executors
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 
 /** Installed MicMask streaming models emit the last part of their window. w-okada models emit it all. */
 data class CoverVocoder(val sampleRate: Int, val features: Int, val outputFrames: Int? = null)
@@ -33,6 +35,7 @@ data class RvcConfig(
     /** 记录中间产物（逐级对齐验证用），正式运行请关掉 */
     val captureDebug: Boolean = false,
     val singing: Boolean = false,
+    val indexProbes: Int = 1,
 )
 
 /**
@@ -119,12 +122,12 @@ class RvcPipeline(
         if (index != null && cfg.indexRate > 0f) {
             onProgress("音色检索", 0.25f)
             t = System.nanoTime()
-            cur = index.mix(cur, cfg.indexRate, cfg.topK)
+            cur = index.mix(cur, cfg.indexRate, cfg.topK, cfg.indexProbes)
             timings["index"] = (System.nanoTime() - t) / 1_000_000
             if (cap) debug["feat_after_index"] = flatten(cur)
         }
 
-        val feats0 = if (cfg.protect < 0.5f) feats else null
+        val feats0 = if (cfg.protect < 0.5f && (cur !== feats || cap)) feats else null
 
         // ---------- 3. 最近邻上采样 x2 ----------
         cur = Rmvpe.nearestUp2(cur)
@@ -150,10 +153,9 @@ class RvcPipeline(
 
         // ---------- 5. f0 -> pitch / pitchf ----------
         val contour = if (cfg.singing) Rmvpe.correctSingingOctaves(f0) else f0
-        val (pitchAll, pitchfAll) = Rmvpe.f0ToPitch(contour, cfg.pitchShift)
-        val tf = minOf(cur.size, pitchAll.size)
-        val pitch = pitchAll.copyOf(tf)
-        val pitchf = pitchfAll.copyOf(tf)
+        val alignedF0 = alignF0ToHubert(contour, cur.size)
+        val (pitch, pitchf) = Rmvpe.f0ToPitch(alignedF0, cfg.pitchShift)
+        val tf = alignedF0.size
         if (cap) {
             debug["pitch"] = pitch
             debug["pitchf"] = pitchf
@@ -162,10 +164,10 @@ class RvcPipeline(
         // ---------- 6. protect 混合 ----------
         val finalFeats: Array<FloatArray>
         if (up != null) {
-            val w = FloatArray(tf) { if (pitchf[it] > 0f) 1f else cfg.protect }
+            val w = FloatArray(tf) { Protect.weight(pitchf, it, tf, cfg.protect.coerceIn(0f, 0.5f)) }
             finalFeats = Array(tf) { i ->
                 val a = cur[i]; val b = up[i]; val wi = w[i]
-                FloatArray(a.size) { j -> a[j] * wi + b[j] * (1f - wi) }
+                if (wi == 1f || a === b) a else FloatArray(a.size) { j -> a[j] * wi + b[j] * (1f - wi) }
             }
             if (cap) debug["protect_weight"] = w
         } else {
@@ -236,6 +238,12 @@ class RvcPipeline(
         require(emit in 2..window && frameSize > 0) { "Invalid RVC window" }
         val left = if (compat) 16 else window - emit
         val fade = minOf(5, emit / 2)
+        val fadeSamples = fade * frameSize
+        fun fadeIn(samples: Int) = FloatArray(samples) { i ->
+            (0.5 - 0.5 * cos(PI * i / maxOf(1, samples - 1))).toFloat()
+        }
+        val fullFade = fadeIn(fadeSamples)
+        val shortFade = fadeIn(frameSize)
         val output = FloatArray(feats.size * frameSize)
         val phone = FloatArray(window * voice.features)
         val coarse = LongArray(window)
@@ -261,12 +269,29 @@ class RvcPipeline(
             val end = minOf(start + emit, feats.size)
             val count = (end - start) * frameSize
             require(waveform.size >= crop + count) { "RVC output too short" }
+            val offset = start * frameSize
+            val shared = minOf(fadeSamples, count)
+            // Match the live seam policy without shifting samples off the backing track timeline.
+            val fadeIn = if (start > 0 && (0 until shared step frameSize).any { from ->
+                    var energy = 0f
+                    var difference = 0f
+                    for (i in from until minOf(from + frameSize, shared)) {
+                        val old = output[offset + i]
+                        val next = waveform[crop + i]
+                        val delta = old - next
+                        energy += old * old + next * next
+                        difference += delta * delta
+                    }
+                    difference > 0.2f * energy
+                }) shortFade else fullFade
             for (i in 0 until count) {
                 val outIndex = start * frameSize + i
                 val sample = waveform[crop + i]
                 require(sample.isFinite()) { "Invalid RVC output" }
-                val weight = if (start > 0 && i < fade * frameSize) i.toFloat() / (fade * frameSize) else 1f
-                output[outIndex] += (sample - output[outIndex]) * weight
+                output[outIndex] = if (start > 0 && i < fadeIn.size) {
+                    val weight = fadeIn[i]
+                    output[outIndex] * (1f - weight) + sample * weight
+                } else sample
             }
             if (end == feats.size) break
             start += emit - fade
@@ -331,72 +356,40 @@ class RvcPipeline(
             val phone: FloatArray, val pitch: LongArray,
             val pitchf: FloatArray, val rnd: FloatArray,
         )
-        val blocks = ArrayList<Blk>()
         var nblk = 0
-        var s = 0
-        while (s < t) {
-            val e = minOf(s + t0, t)
-            val n = e - s
+        val blocks = sequence {
+            var s = 0
+            while (s < t) {
+                val e = minOf(s + t0, t)
+                val n = e - s
 
-            java.util.Arrays.fill(phoneBuf, 0f)
-            for (i in 0 until n) System.arraycopy(feats[s + i], 0, phoneBuf, i * d, d)
-            for (i in 0 until n) {
-                pitchBuf[i] = pitch[s + i]
-                pitchfBuf[i] = pitchf[s + i]
-            }
-            for (i in n until t0) {
-                pitchBuf[i] = 1L
-                pitchfBuf[i] = 0f
-            }
-            fillRnd(rng, rndBuf, nblk)
-            if (cap) blockPhone.add(phoneBuf.copyOf())
-            // 每块独占输入缓冲，避免并发 run 时互相踩内存
-            blocks.add(
-                Blk(s, n, e, phoneBuf.copyOf(), pitchBuf.copyOf(), pitchfBuf.copyOf(), rndBuf.copyOf())
-            )
-            nblk++
-            if (e >= t) break
-            s += hop
-        }
-
-        // ---------- 阶段 B：分块推理（blockParallelism > 1 时并发） ----------
-        val results = arrayOfNulls<FloatArray>(blocks.size)
-        val nThr = blockParallelism.coerceIn(1, maxOf(1, blocks.size))
-        if (nThr <= 1) {
-            for (i in blocks.indices) {
-                val b = blocks[i]
-                results[i] = runNetGBlock(b.phone, b.pitch, b.pitchf, b.rnd, t0, d, cfg)
-                onProgress("合成波形", 0.6f + 0.38f * ((i + 1).toFloat() / blocks.size))
-            }
-        } else {
-            val pool = Executors.newFixedThreadPool(nThr) { r ->
-                Thread(r, "netg-block").also { it.isDaemon = true }
-            }
-            try {
-                val futs = blocks.indices.map { i ->
-                    val b = blocks[i]
-                    pool.submit { results[i] = runNetGBlock(b.phone, b.pitch, b.pitchf, b.rnd, t0, d, cfg) }
+                java.util.Arrays.fill(phoneBuf, 0f)
+                for (i in 0 until n) System.arraycopy(feats[s + i], 0, phoneBuf, i * d, d)
+                for (i in 0 until n) {
+                    pitchBuf[i] = pitch[s + i]
+                    pitchfBuf[i] = pitchf[s + i]
                 }
-                var done = 0
-                for (f in futs) {
-                    f.get()
-                    done++
-                    onProgress("合成波形", 0.6f + 0.38f * (done.toFloat() / blocks.size))
+                for (i in n until t0) {
+                    pitchBuf[i] = 1L
+                    pitchfBuf[i] = 0f
                 }
-            } finally {
-                pool.shutdown()
+                fillRnd(rng, rndBuf, nblk, t0, hop, overlap)
+                if (cap) blockPhone.add(phoneBuf.copyOf())
+                // 每块独占输入缓冲，避免并发 run 时互相踩内存
+                yield(Blk(s, n, e, phoneBuf.copyOf(), pitchBuf.copyOf(), pitchfBuf.copyOf(), rndBuf.copyOf()))
+                nblk++
+                if (e >= t) break
+                s += hop
             }
         }
 
-        // ---------- 阶段 C：顺序重叠相加 ----------
         val blockAudio = ArrayList<FloatArray>()
         val blockLens = ArrayList<Int>()
-        for ((idx, b) in blocks.withIndex()) {
-            val yAll = results[idx] ?: continue
+        fun merge(b: Blk, yAll: FloatArray) {
             val need = b.n * upp
             val w = DoubleArray(need)
             java.util.Arrays.fill(w, 1.0)
-            if (idx > 0 && fade > 0) {
+            if (b.s > 0 && fade > 0) {
                 val m = minOf(fade, need)
                 for (i in 0 until m) w[i] = i / fadeDen
             }
@@ -413,6 +406,33 @@ class RvcPipeline(
                 blockAudio.add(yAll.copyOf(need))
                 blockLens.add(need)
             }
+        }
+
+        val blockCount = 1 + (maxOf(0, t - t0) + hop - 1) / hop
+        val workers = blockParallelism.coerceIn(1, blockCount)
+        val pool = if (workers > 1) Executors.newFixedThreadPool(workers) { r ->
+            Thread(r, "netg-block").also { it.isDaemon = true }
+        } else null
+        var completed = 0
+        fun consume(b: Blk, y: FloatArray) {
+            merge(b, y)
+            completed++
+            onProgress("合成波形", 0.6f + 0.38f * completed / blockCount)
+        }
+        fun synthesize(b: Blk) = runNetGBlock(b.phone, b.pitch, b.pitchf, b.rnd, t0, d, cfg)
+        try {
+            if (pool == null) {
+                for (block in blocks) consume(block, synthesize(block))
+            } else {
+                for (batch in blocks.chunked(workers)) {
+                    val pending = batch.map { block ->
+                        pool.submit(java.util.concurrent.Callable { synthesize(block) })
+                    }
+                    for (i in batch.indices) consume(batch[i], pending[i].get())
+                }
+            }
+        } finally {
+            pool?.shutdown()
         }
 
         if (cap) {
@@ -435,8 +455,10 @@ class RvcPipeline(
             val a = abs(v)
             if (a > maxAbs) maxAbs = a
         }
-        val gain = 0.95f / maxAbs
-        for (i in 0 until total) out[i] *= gain
+        if (maxAbs > 0.95f) {
+            val gain = 0.95f / maxAbs
+            for (i in 0 until total) out[i] *= gain
+        }
         return out
     }
 
@@ -485,13 +507,21 @@ class RvcPipeline(
      * 这个 0.66666 是原版 PyTorch 内部的缩放，而 ONNX 版噪声由外部传入且不乘
      * （官方 onnx_inference.py 也漏了）—— 不补 cos 会掉到 0.87。
      */
-    private fun fillRnd(rng: Random, buf: FloatArray, block: Int) {
+    private fun fillRnd(rng: Random, buf: FloatArray, block: Int, frames: Int, hop: Int, overlap: Int) {
         val provided = rndProvider?.invoke(block)
         if (provided != null) {
             System.arraycopy(provided, 0, buf, 0, minOf(provided.size, buf.size))
             return
         }
-        for (i in buf.indices) buf[i] = (rng.nextGaussian() * 0.66666).toFloat()
+        val shared = if (block == 0 || rndProvider != null) 0 else overlap
+        for (channel in 0 until buf.size / frames) {
+            val offset = channel * frames
+            // The overlapping part represents the same capture frames in both blocks.
+            if (shared > 0) buf.copyInto(buf, offset, offset + hop, offset + frames)
+            for (i in offset + shared until offset + frames) {
+                buf[i] = (rng.nextGaussian() * 0.66666).toFloat()
+            }
+        }
     }
 
     private fun flatten(a: Array<FloatArray>): FloatArray {

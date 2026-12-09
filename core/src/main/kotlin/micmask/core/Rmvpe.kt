@@ -5,6 +5,15 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.pow
 
+/** Match the centered pitch grid to the 10 ms slots of the duplicated HuBERT rows. */
+fun alignF0ToHubert(f0: FloatArray, frames: Int, firstF0Center: Int = 0): FloatArray {
+    // The first valid HuBERT row spans 400 samples (stride 320). Its two slots have
+    // centers at 120 and 280 samples. RMVPE starts at 0, FCPE at 80 (all at 16 kHz).
+    val firstHubertCenter = 400 / 2 - Mel.HOP / 2
+    val offset = ((firstHubertCenter - firstF0Center + Mel.HOP / 2) / Mel.HOP).coerceIn(0, f0.size)
+    return f0.copyOfRange(offset, offset + minOf(frames, f0.size - offset))
+}
+
 /**
  * RMVPE 后处理，逐行对齐 infer/lib/rmvpe.py 的 RMVPE.decode / to_local_average_cents，
  * 以及 infer/modules/vc/pipeline.py 里的 f0 -> (pitch, pitchf) 变换。
@@ -60,18 +69,37 @@ object Rmvpe {
         return if (hz == 10.0) 0f else hz.toFloat()
     }
 
-    /** Only replace an isolated octave jump bracketed by mutually consistent voiced frames. */
+    /** Repair short octave errors and single-frame gaps between consistent voiced anchors. */
     fun correctSingingOctaves(f0: FloatArray): FloatArray = f0.copyOf().also { corrected ->
         for (i in 1 until f0.lastIndex) {
             val before = f0[i - 1]
             val after = f0[i + 1]
-            if (before <= 0f || after <= 0f || f0[i] <= 0f) continue
+            if (before <= 0f || after <= 0f) continue
+            if (f0[i] == 0f && maxOf(before, after) <= minOf(before, after) * 1.05f) {
+                corrected[i] = (before + after) * 0.5f
+                continue
+            }
             if (maxOf(before, after) > minOf(before, after) * 1.10f) continue
             val ratio = f0[i] / ((before + after) * 0.5f)
             corrected[i] = when (ratio) {
                 in 1.85f..2.15f -> f0[i] * 0.5f
                 in 0.465f..0.54f -> f0[i] * 2f
                 else -> f0[i]
+            }
+        }
+        for (length in 2..3) {
+            for (start in 1 until f0.size - length) {
+                val before = f0[start - 1]
+                val after = f0[start + length]
+                if (before <= 0f || after <= 0f || maxOf(before, after) > minOf(before, after) * 1.10f) continue
+                val anchor = (before + after) * 0.5f
+                val frames = start until start + length
+                val scale = when {
+                    frames.all { f0[it] / anchor in 1.85f..2.15f } -> 0.5f
+                    frames.all { f0[it] / anchor in 0.465f..0.54f } -> 2f
+                    else -> continue
+                }
+                for (i in frames) corrected[i] = f0[i] * scale
             }
         }
     }

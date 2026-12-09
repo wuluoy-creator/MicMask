@@ -23,7 +23,7 @@ MicMask 在手机本地把你的声音实时转换成另一个音色，并直接
 ## 功能
 
 - **AI 实时变声**：标准 0.3 秒 / 省电 0.5 秒两档，自动测速选档、跟不上时自动降档；半音偏移、音量增益、检索比例（index）、静音门限、线程数、推理绑大核等可调；变声中可直接切换音色
-- **推理加速（2.1 测试版起）**：声码器可选 ORT / NEON fp16 / 骁龙 NPU，内置 FP16 权重和兼容版 INT8 HuBERT 可选上 NPU；NPU 运行库首次使用时经你同意后从官方 Maven 源下载，不随安装包分发
+- **推理加速（2.1 测试版起）**：声码器可选 ORT / NEON fp16 / 骁龙 NPU，内置 HuBERT 和兼容版 INT8 HuBERT 可选上 NPU；NPU 运行库首次使用时经你同意后从官方 Maven 源下载，不随安装包分发
 - **一键性能测试**：实测本机后自动采用最快的声码器、HuBERT 后端和特征 / 合成线程数
 - **音色微调（实验）**：响度跟随（音量起伏跟原声走）、共振峰偏移（音高不变改厚薄）、相位锁定（减轻块边界的轻微嗒嗒声）
 - **导入音色**：社区模型仓库一键下载；手机直接导入 RVC `.pth` + `.index`（本机转换与量化）；兼容 w-okada 导出的 ONNX
@@ -72,7 +72,7 @@ MicMask 在手机本地把你的声音实时转换成另一个音色，并直接
 
 MicMask **不附带任何音色模型**。在「实时 → 模型仓库 → 仓库管理」填写仓库地址（models.json 链接、GitHub 或 CNB 仓库），或在「实时 → 本地音色」导入模型。请只使用你本人的声音或已获得授权的模型。
 
-常规 APK 内置约 181 MiB 的 RVC HuBERT 和约 94 MiB 的 INT8 RMVPE。HuBERT 提供 v1 和 v2 特征，CPU 加载时将 FP16 权重展开成 FP32。首次启动会释放基础模型。实时注入还会在推理进程的工作目录保留当前模型副本。
+常规 APK 内置约 360 MiB 的 RVC HuBERT 和约 94 MiB 的 INT8 RMVPE。HuBERT 提供 v1 和 v2 特征，权重和 CPU 推理均使用 FP32。首次启动会释放基础模型。实时注入还会在推理进程的工作目录保留当前模型副本。
 
 在「实时 → 推理后端」可分别导入自定义 HuBERT 和 RMVPE 的 ONNX 文件，也可以切回内置版。已安装的兼容版 INT8 HuBERT 仍可选。实时变声、录播和文件变声在下次加载时读取所选模型。
 
@@ -81,7 +81,7 @@ MicMask **不附带任何音色模型**。在「实时 → 模型仓库 → 仓�
 2.1 测试版起，AI 实时变声可以把部分推理交给骁龙 NPU（QNN HTP）：
 
 - **声码器**：自动 / ORT / NEON fp16 / NPU。自动会实测几种方式取最快；NEON fp16 需要 ARMv8.2 半精度指令。
-- **HuBERT 用 NPU**适用于内置 FP16 权重版和兼容版 INT8。首次使用在本机编译模型，输出校验通过且快于 CPU 时才启用。
+- **HuBERT 用 NPU**适用于内置 HuBERT 和兼容版 INT8。首次使用在本机编译模型，输出校验通过且快于 CPU 时才启用。
 - **NPU 组件**：高通 QNN 运行库按高通自己的许可发布，不属于 MicMask 的开源部分，不随 APK 或仓库分发；首次开启时经你同意后，从 Maven Central 或其国内镜像下载官方包并逐个校验。
 - 支持的骁龙平台按 SoC 自动匹配 HTP 版本（V68–V81）。联发科等非骁龙芯片只用 CPU：天玑 9300 系实测 NNAPI 和 WebGPU 都比 CPU 慢，所以不接。
 - 出错或校验不通过会自动退回 CPU 通路，不影响出声。
@@ -94,13 +94,13 @@ MicMask **不附带任何音色模型**。在「实时 → 模型仓库 → 仓�
 
 ```sh
 python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
-python -m pip install transformers==4.49.0 onnx==1.20.1
+python -m pip install transformers==4.49.0 onnx==1.20.1 onnxruntime==1.24.4
 python tools/export_hubert.py
 python tools/fetch_rmvpe.py
 ./gradlew :app:assembleDebug
 ```
 
-内置模型保存为 `model_assets/hubert_fp16.onnx` 和 `model_assets/rmvpe_q8.onnx`，本地和 GitHub Actions 使用相同的准备脚本。`-PbundleModels=true` 额外打包 `model_assets/models/` 中的模型。
+内置模型保存为 `model_assets/hubert_fp32.onnx` 和 `model_assets/rmvpe_q8.onnx`，本地和 GitHub Actions 使用相同的准备脚本。`-PbundleModels=true` 额外打包 `model_assets/models/` 中的模型。
 
 需要 JDK 17、Android SDK（compileSdk 37）。发版签名通过 `-PsigningProps=signing.properties`（storeFile / storePassword / keyAlias / keyPassword）传入，签名文件不要放进仓库。
 

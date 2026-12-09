@@ -17,6 +17,7 @@ import micmask.core.Mel
 import micmask.core.PostFx
 import micmask.core.PostFxSettings
 import micmask.core.Resampler
+import micmask.core.alignF0ToHubert
 import micmask.core.Rmvpe
 import com.taocrypt.micmask.inject.MicInjector
 import com.taocrypt.micmask.inject.StreamModelCache
@@ -145,7 +146,7 @@ class LiveRvc(private val open0: (String) -> Any?) {
         /** setVocoder 位域：低 2 位声码器、4 = HuBERT NPU、8 = 音高 FCPE（alpha.27）、16 = NEON 合并计算（PR #3 原为 8，合并时让给 FCPE） */
         const val FCPE_FLAG = 8
         const val FUSED_NEON_FLAG = 16
-        /** 与 HuBERT NPU 的第 3 位一起传入，标记随应用打包的 FP16 权重图。 */
+        /** 与 HuBERT NPU 的第 3 位一起传入，标记随应用打包的浮点权重图，使用 HTP FP16 精度。 */
         internal const val HUBERT_FP16_FLAG = 32
         val NETG_FILES = ModelStore.LIVE_NETG_ALL
         const val FORMANT_PSOLA = 0
@@ -2029,12 +2030,10 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 val hub = runHubert(a16, activeIndex, indexRate, keepRaw = keepRaw)
                 val phone = hub.phone; val idxMs = hub.indexMs
                 val tR = System.nanoTime()
-                val f0All = runF0(a16, if (adv % 3 == 0) adv / 3 else 0)
-                check(f0All.isNotEmpty() && f0All.all { it.isFinite() && it >= 0f }) { "基频输出无效" }
+                val f0 = runF0(a16, if (adv % 3 == 0) adv / 3 else 0)
                 val tE = System.nanoTime()
                 lastFeatT = tE
-                val f0 = FloatArray(T) { i -> f0All[minOf(i + 1, f0All.size - 1)] }
-                // phone 第 i 帧与 f0[i]（= f0All[i+1]）对应；清音帧按 protect 混回未检索的原特征（与文件变声 RvcPipeline 同口径）
+                // f0 已与 phone 逐帧对齐。按相同的清浊音权重混回未检索的特征。
                 val nProt = hub.raw?.let { micmask.core.Protect.applyFlat(phone, it, emb, T, f0, pr) } ?: -1
                 val (pitch, pitchf) = Rmvpe.f0ToPitch(f0, shift.semitones, shift.speechPitch)
                 lastFeatMs = (System.nanoTime() - t0) / 1_000_000
@@ -2235,30 +2234,21 @@ class LiveRvc(private val open0: (String) -> Any?) {
         if (!QnnVocoder.init(dir)) return featMs
         val cpu = hubert ?: return featMs
         val t = System.nanoTime()
-        val speech16 = if (hubertFp16Requested) {
-            val speech = BenchmarkSpeech.read48k()
-            val start = (speech.size - WIN48) / 2
-            LiveDecimator().process(FloatArray(WIN48) { speech[start + it] / 32768f })
-        } else null
-        val s = QnnHubert.open(env, dir, f, WIN48 / 3, cpu, featOut(), speech16) ?: run {
+        val speech = BenchmarkSpeech.read48k()
+        val speech16 = benchmarkInput(speech, (speech.size - WIN48) / 2)
+        val s = QnnHubert.open(env, dir, f, cpu, featOut(), speech16, hubertFp16Requested) ?: run {
             if (hubertFp16Requested || QnnHubert.knownBad(f) != null) hubNpuNote = "HuBERT NPU 校验未通过，使用 CPU"
             return featMs
         }
         val ms = try {
-            if (speech16 != null) benchFp16Hubert(cpu, s, speech16) else {
-                val z = FloatArray(WIN48 / 3) { (Math.random().toFloat() - 0.5f) * 0.1f }
-                QnnHubert.run(env, s, z, featOut())
-                val started = System.nanoTime()
-                repeat(3) { QnnHubert.run(env, s, z, featOut()) }
-                (System.nanoTime() - started) / 3_000_000
-            }
+            benchNpuHubert(cpu, s, speech16)
         } catch (e: Throwable) {
             runCatching { s.close() }
             QnnHubert.markBad(f, "试跑出错：${e.message ?: e.javaClass.simpleName}")
             hubNpuNote = "HuBERT NPU 试跑失败，使用 CPU"
             throw e
         }
-        if (ms == null || (speech16 == null && hubMs > 0 && ms >= hubMs)) {
+        if (ms == null) {
             hubNpuNote = "HuBERT NPU 不比 CPU 快，使用 CPU"
             L.w("live $hubNpuNote")
             s.close()
@@ -2271,17 +2261,20 @@ class LiveRvc(private val open0: (String) -> Any?) {
         return nf
     }
 
-    /** 两个输出头都要快于 CPU，才能在热切换音色时继续使用同一个 HTP 会话。 */
-    private fun benchFp16Hubert(cpu: OrtSession, htp: OrtSession, speech: FloatArray): Long? = featExec.measure {
+    /** FP16 两个输出头都要快于 CPU，才能在热切换音色时继续使用同一个 HTP 会话。 */
+    private fun benchNpuHubert(cpu: OrtSession, htp: OrtSession, speech: FloatArray): Long? = featExec.measure {
         fun time(session: OrtSession, dim: Int): Long {
             val start = System.nanoTime()
             runHubert(speech, s = session, dimension = dim)
             return System.nanoTime() - start
         }
         var selectedMs = 0L
-        for (dim in intArrayOf(256, 768)) {
-            time(cpu, dim)
-            time(htp, dim)
+        var waveProbe: Pair<FloatArray, FloatArray>? = null
+        val dimensions = if (hubertFp16Requested) intArrayOf(256, 768) else intArrayOf(emb)
+        for (dim in dimensions) {
+            val cpuPhone = runHubert(speech, s = cpu, dimension = dim).phone
+            val htpPhone = runHubert(speech, s = htp, dimension = dim).phone
+            if (hubertFp16Requested && dim == emb) waveProbe = cpuPhone to htpPhone
             val cpuTimes = LongArray(5)
             val htpTimes = LongArray(5)
             for (i in cpuTimes.indices) {
@@ -2300,6 +2293,23 @@ class LiveRvc(private val open0: (String) -> Any?) {
             L.i("live HuBERT ${dim}维试跑：CPU ${cpuMedian / 1_000_000}ms，HTP ${htpMedian / 1_000_000}ms（中位数）")
             if (htpMedian >= cpuMedian) return@measure null
             if (dim == emb) selectedMs = htpMedian / 1_000_000
+        }
+        waveProbe?.let { (cpuPhone, htpPhone) ->
+            val (pitch, pitchf) = Rmvpe.f0ToPitch(runF0(speech))
+            val synth = checkNotNull(netG)
+            synExec.measure {
+                fun synthesize(phone: FloatArray) = compatOf(synth)?.let { runCompat(synth, it, phone, pitch, pitchf) }
+                    ?: runOrt(synth, phone, pitch, pitchf)
+                val reference = synthesize(cpuPhone)
+                val candidate = synthesize(htpPhone)
+                check(RvcReplayClock.validWave(reference) && RvcReplayClock.validWave(candidate, reference.size)) {
+                    "HuBERT 波形试跑输出无效"
+                }
+                // 合成图的随机激励可能不同。记录电平差，不用逐采样 SNR 判定 HuBERT。
+                val cpuDb = 20 * kotlin.math.log10(maxOf(1e-8, rms(reference)))
+                val htpDb = 20 * kotlin.math.log10(maxOf(1e-8, rms(candidate)))
+                L.i("RVC_HUBERT_WAVE samples=${reference.size} cpuDbFS=${"%.1f".format(cpuDb)} htpDbFS=${"%.1f".format(htpDb)}")
+            }
         }
         selectedMs
     }
@@ -2340,20 +2350,24 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 require(flat.size.toLong() == t.toLong() * d) { "HuBERT 输出形状异常" }
                 var indexMs = 0L
                 val mixed = if (ix != null && rate > 0.01f) {
-                    val rows = Array(t) { i -> flat.copyOfRange(i * d, (i + 1) * d) }
+                    require(ix.d == d) { "索引与 HuBERT 特征维度不符" }
                     val started = System.nanoTime()
-                    ix.mix(rows, rate).also { indexMs = (System.nanoTime() - started) / 1_000_000 }
+                    ix.mixFlat(flat, rate).also { indexMs = (System.nanoTime() - started) / 1_000_000 }
                 } else null
                 val raw = if (keepRaw && mixed != null) packHubertPhone(flat, d, T, dimension) else null
-                return HubertOut(packHubertPhone(flat, d, T, dimension, mixed), indexMs, raw)
+                return HubertOut(packHubertPhone(mixed ?: flat, d, T, dimension), indexMs, raw)
             }
         }
     }
 
-    /** 音高：按当前音高会话走 RMVPE 或 FCPE，输出同为 100 帧/秒的 f0（Hz，0 = 清音），1.02 s 窗口 103 帧 */
+    /** 输出与 100 Hz 的 phone 逐帧对应的 f0（Hz，0 = 清音）。 */
     private fun runF0(x16: FloatArray, advance: Int = 0): FloatArray {
         val p = f0!!
-        return if (p.kind == 1) runFcpe(p.s, x16, advance) else runRmvpe(p.s, x16, advance)
+        val fromFcpe = p.kind == 1
+        val raw = if (fromFcpe) runFcpe(p.s, x16, advance) else runRmvpe(p.s, x16, advance)
+        val aligned = alignF0ToHubert(raw, T, if (fromFcpe) FcpeMel.FIRST_FRAME_CENTER else 0)
+        check(aligned.size == T && aligned.all { it.isFinite() && it >= 0f }) { "基频输出无效" }
+        return aligned
     }
 
     /** 加载音高会话：要 FCPE 但文件缺失或加载失败时退回 RMVPE 并记警告 */
@@ -2484,8 +2498,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
 
     private data class PreOut(val z: FloatArray, val zl: Int, val har: FloatArray, val cond: FloatArray?)
 
-    private fun preRun(v: VocPath, phone: FloatArray, pitch: LongArray, pitchf: FloatArray): PreOut {
-        withStreamResult(v.pre, phone, pitch, pitchf) { res ->
+    private fun preRun(v: VocPath, phone: FloatArray, pitch: LongArray, pitchf: FloatArray,
+                       phase: Float = ph0Now): PreOut {
+        withStreamResult(v.pre, phone, pitch, pitchf, phase) { res ->
             fun get(n: String): OnnxTensor = res.get(n).orElseThrow { IllegalStateException("前半图缺输出 $n") } as OnnxTensor
             val zt = get(v.split.z); val zl = (zt.info as TensorInfo).shape[2].toInt()
             return PreOut(zt.floatBuffer.takeCopiedFloats(), zl, get(v.split.har).floatBuffer.takeCopiedFloats(),
@@ -2494,13 +2509,13 @@ class LiveRvc(private val open0: (String) -> Any?) {
     }
 
     private inline fun <R> withStreamResult(s: OrtSession, phone: FloatArray, pitch: LongArray,
-            pitchf: FloatArray, read: (OrtSession.Result) -> R): R {
+            pitchf: FloatArray, phase: Float = ph0Now, read: (OrtSession.Result) -> R): R {
         val buf = RvcSynthInputs.fill(phone, pitch, pitchf)
         val frames = longArrayOf(1, T.toLong())
         OnnxTensor.createTensor(env, buf.phone, longArrayOf(1, T.toLong(), (phone.size / T).toLong())).use { a ->
             OnnxTensor.createTensor(env, buf.pitch, frames).use { b ->
                 OnnxTensor.createTensor(env, buf.pitchf, frames).use { c ->
-                    return s.run(withPh0(env, s, mapOf("phone" to a, "pitch" to b, "pitchf" to c), ph0Now)).use(read)
+                    return s.run(withPh0(env, s, mapOf("phone" to a, "pitch" to b, "pitchf" to c), phase)).use(read)
                 }
             }
         }
@@ -2565,13 +2580,15 @@ class LiveRvc(private val open0: (String) -> Any?) {
         val t = System.nanoTime()
         val (sp, pre) = splitFor(f, owner) ?: return null
         try {
-            // 前半图跑一次：拿 z 的帧数（NPU 图要固定形状）；首次校验用固定种子的 3 组输入（同一音色每次判定结果一致）
             val probe = VocPath(owner, pre, sp, "", "probe", { _, _, _, _ -> FloatArray(0) }, {})
             val zl = preRun(probe, ph, pi, pf).zl
-            val samples = checkInputs(ph.size).map { (cp, cpi, cpf) ->
-                val o = preRun(probe, cp, cpi, cpf)
-                check(o.zl == zl) { "前半图 z 帧数不一致 ${o.zl} != $zl" }
-                Triple(o.z, o.har, o.cond)
+            // 已有有效结论时无需再次提取人声的 HuBERT 和 F0。
+            val samples = {
+                vocoderSpeechInputs(ph.size / T).map { (phone, pitch, pitchf) ->
+                    val o = preRun(probe, phone, pitch, pitchf, phase = 0f)
+                    check(o.zl == zl) { "前半图 z 帧数不一致 ${o.zl} != $zl" }
+                    Triple(o.z, o.har, o.cond)
+                }
             }
             var ref: NeonVocoder.Dec? = null
             val dec = try {
@@ -2586,16 +2603,40 @@ class LiveRvc(private val open0: (String) -> Any?) {
         } catch (e: Throwable) { pre.closeOwned(); throw e }
     }
 
-    /** NPU 声码器校验输入：固定种子（与音色无关），3 组不同音高（约 110 / 220 / 330 Hz），可复现 */
-    private fun checkInputs(n: Int): List<Triple<FloatArray, LongArray, FloatArray>> =
-        listOf(110f, 220f, 330f).mapIndexed { k, hz ->
-            val r = java.util.Random(0x4D4D4E50L + k)
-            val coarse = (1127.0 * kotlin.math.ln(1 + hz / 700.0)).let { m ->
-                val lo = 1127.0 * kotlin.math.ln(1 + 50 / 700.0); val hi = 1127.0 * kotlin.math.ln(1 + 1100 / 700.0)
-                ((m - lo) * 254 / (hi - lo) + 1).toLong().coerceIn(1, 255)
+    private fun benchmarkInput(speech: ShortArray, start: Int): FloatArray =
+        LiveDecimator().process(FloatArray(WIN48) { speech[start + it] / 32768f })
+
+    private fun vocoderSpeechInputs(width: Int): List<Triple<FloatArray, LongArray, FloatArray>> = featExec.measure {
+        val speech = BenchmarkSpeech.read48k()
+        val active = checkNotNull(hubert)
+        val head = if (width == 256) "feat9" else "feat"
+        // 跨 v1/v2 切换时，正在出声的会话可能仅提供旧音色的输出头。
+        val needsFullModel = if (width == 256) head !in active.outputNames else active.outputNames == setOf("feat9")
+        val reference = if (needsFullModel) {
+            val source = checkNotNull(open(ModelStore.HUBERT))
+            affinity.featurePool(effF) {
+                if (source is File) OrtLoad.create(env, source) { sessionOptions(effF, true) }
+                else OrtLoad.create(env, source.toString()) { sessionOptions(effF, true) }
             }
-            Triple(FloatArray(n) { r.nextFloat() - 0.5f }, LongArray(T) { coarse }, FloatArray(T) { hz })
+        } else active
+        try {
+            if (width == 256) check(head in reference.outputNames) { "HuBERT 缺少 $head 输出" }
+            val starts = listOf((speech.size - WIN48) / 2, SR / 4)
+            starts.flatMapIndexed { i, start ->
+                val input = benchmarkInput(speech, start)
+                val phone = inferHubert(input, null, 0f, reference, width, keepRaw = false).phone
+                val f0 = runF0(input)
+                val (pitch, pitchf) = Rmvpe.f0ToPitch(f0)
+                val normal = Triple(phone, pitch, pitchf)
+                if (i == 0) {
+                    val (lowPitch, lowPitchf) = Rmvpe.f0ToPitch(f0, -12f)
+                    listOf(normal, Triple(phone, lowPitch, lowPitchf))
+                } else listOf(normal)
+            }
+        } finally {
+            if (reference !== active) reference.closeOwned()
         }
+    }
 
     private fun runCompat(s: OrtSession, c: Compat, phone: FloatArray, pitch: LongArray, pitchf: FloatArray): FloatArray {
         val d = (phone.size / T).toLong(); val n = T.toLong()
@@ -2618,5 +2659,5 @@ class LiveRvc(private val open0: (String) -> Any?) {
         } finally { ins.values.forEach { runCatching { it.close() } } }
     }
 
-    @Suppress("unused") private fun rms(x: FloatArray) = sqrt(x.sumOf { (it * it).toDouble() } / x.size)
+    private fun rms(x: FloatArray) = sqrt(x.sumOf { (it * it).toDouble() } / x.size)
 }

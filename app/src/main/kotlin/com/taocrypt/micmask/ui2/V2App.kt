@@ -983,7 +983,7 @@ private fun HubertPreference(vm: MainViewModel, st: UiState) {
     }
     val enabled = vm.canChangeFeatureModels(st)
     val choices = buildList {
-        add(HubertSource.BUILTIN to tr("内置 HuBERT（FP16）"))
+        add(HubertSource.BUILTIN to tr("内置 HuBERT（FP32）"))
         if (vm.hasHubert(HubertSource.CUSTOM)) add(HubertSource.CUSTOM to tr("自定义 HuBERT"))
         if (vm.hasHubert(HubertSource.LEGACY)) add(HubertSource.LEGACY to tr("兼容版 HuBERT（INT8）"))
     }

@@ -162,7 +162,7 @@ abstract class PrepareAssets @javax.inject.Inject constructor(
             from(rmvpeLicense) { into("rmvpe"); rename { "LICENSE.txt" } }
             from(models) { into("models") }
         }
-        writeDigest(output.file("hubert/hubert_fp16.onnx").get().asFile)
+        writeDigest(output.file("hubert/hubert_fp32.onnx").get().asFile)
         writeDigest(output.file("rmvpe/rmvpe_q8.onnx").get().asFile)
     }
 
@@ -181,7 +181,7 @@ abstract class PrepareAssets @javax.inject.Inject constructor(
 }
 val prepareAssets = tasks.register<PrepareAssets>("prepareAssets") {
     manual.set(rootProject.layout.projectDirectory.file("docs/manual.md"))
-    hubert.set(rootProject.layout.projectDirectory.file("model_assets/hubert_fp16.onnx"))
+    hubert.set(rootProject.layout.projectDirectory.file("model_assets/hubert_fp32.onnx"))
     hubertLicense.set(rootProject.layout.projectDirectory.file("notices/RVC-MIT.txt"))
     rmvpe.set(rootProject.layout.projectDirectory.file("model_assets/rmvpe_q8.onnx"))
     rmvpeLicense.set(rootProject.layout.projectDirectory.file("notices/Apache-2.0.txt"))

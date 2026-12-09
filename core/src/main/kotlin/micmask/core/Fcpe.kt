@@ -23,6 +23,7 @@ object FcpeMel {
     const val N_MELS = 128
     private const val BINS = N_FFT / 2 + 1
     private const val LEFT_PAD = (N_FFT - HOP) / 2
+    const val FIRST_FRAME_CENTER = N_FFT / 2 - LEFT_PAD
     private const val CLAMP = 1e-5
 
     fun frames(n: Int) = n / HOP + 1

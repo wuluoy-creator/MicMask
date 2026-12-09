@@ -93,7 +93,14 @@ internal class CoverProject(
 
     private data class Span(val start: Int, val frames: Int)
     private data class Split(val span: Span, val vocal: CoverPcm, val backing: CoverPcm)
-    private data class VocalKey(val span: Span, val voice: String, val settings: CoverConversion)
+    private data class VocalKey(
+        val span: Span,
+        val voice: String,
+        val settings: CoverConversion,
+        val hubertPath: String,
+        val hubertSize: Long,
+        val hubertModified: Long,
+    )
     private data class Vocal(val key: VocalKey, val track: CoverPcm)
     private data class Mix(
         val span: Span, val vocal: CoverPcm, val vocalOrigin: Int, val vocalFx: PostFxSettings,
@@ -279,9 +286,11 @@ internal class CoverProject(
             // Only the isolated lead enters RVC. Keep the remaining original stereo audio for the mix.
             val music = split?.backing ?: backing
             val origin = split?.span?.start ?: 0
-            val key = VocalKey(vocalSpan, voice, project.conversion)
-            val fullVoice = full.vocal?.takeIf { short && it.key.voice == voice && it.key.settings == key.settings }
-            val converted = fullVoice?.track ?: converted(cache, key, vocalSource, origin, progress)
+            val hubert = HubertStore.prepareSelected(context) { progress(tr("正在释放内置 HuBERT…"), 0.44f) }
+                ?: error(tr("HuBERT 模型不可用，请重新导入或检查存储空间"))
+            val key = VocalKey(vocalSpan, voice, project.conversion, hubert.absolutePath, hubert.length(), hubert.lastModified())
+            val fullVoice = full.vocal?.takeIf { short && it.key == key.copy(span = it.key.span) }
+            val converted = fullVoice?.track ?: converted(cache, key, vocalSource, origin, hubert, progress)
             if (!short) _state.update { it.copy(canRemix = true) }
             val mix = project.mix
             val voiceStart = span.start - (fullVoice?.key?.span ?: vocalSpan).start - offsetFrames(mix.vocalOffsetMs)
@@ -333,7 +342,9 @@ internal class CoverProject(
         }
     }
 
-    private fun converted(cache: Cache, key: VocalKey, input: CoverPcm, origin: Int, progress: Progress): CoverPcm {
+    private fun converted(
+        cache: Cache, key: VocalKey, input: CoverPcm, origin: Int, hubert: File, progress: Progress,
+    ): CoverPcm {
         val candidates = ModelStore.LIVE_NETG_ALL.asSequence().map { ModelStore.voiceFile(key.voice, it) }
         val voice = candidates.mapNotNull { ModelStore.locate(context, it) }.firstOrNull()
             ?: error(tr("请先导入或下载音色"))
@@ -341,7 +352,6 @@ internal class CoverProject(
         val index = if (key.settings.indexRate > 0f) {
             ModelStore.locate(context, ModelStore.voiceFile(key.voice, ModelStore.LIVE_INDEX))
         } else null
-        val hubert = HubertStore.selected(context) ?: error(tr("HuBERT 模型不可用，请重新导入或检查存储空间"))
         val rmvpe = RmvpeStore.selected(context) ?: error(tr("RMVPE 模型不可用，请重新导入或检查存储空间"))
         val engine = VcEngine(emptyList(), hubert, rmvpe, voice to index)
         val vocal = pcm("converted.pcm", 1)

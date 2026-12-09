@@ -2,7 +2,6 @@ package micmask.core
 
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
@@ -17,38 +16,73 @@ import kotlin.math.sqrt
  */
 class Resampler(val srcRate: Int, val dstRate: Int, tapsPerZero: Int = 16) {
 
-    private val taps = tapsPerZero
-    private val ratio = dstRate.toDouble() / srcRate
-    private val up = dstRate >= srcRate
+    init { require(srcRate > 0 && dstRate > 0 && tapsPerZero > 0) }
 
-    // 抗混叠截止（相对源 Nyquist）
-    private val cutoff = if (up) 1.0 else ratio
-    private val beta = kaiserBeta(8.0)
-    private val kernelHalf: Double = if (up) taps.toDouble() else (taps / ratio)
+    private val cutoff = min(1.0, dstRate.toDouble() / srcRate)
+    private val kernelHalf = tapsPerZero / cutoff
+    private val beta = 8.0
+    private val windowScale = besselI0(beta)
+    private val rateGcd = gcd(srcRate, dstRate)
+    private val phaseCount = dstRate / rateGcd
+    private val sourceStep = srcRate / rateGcd
 
-    /** 每个输出样本的抽头数与步长都随比例变化，这里直接做浮点相位版本。 */
+    private class Kernel(val start: Int, val weights: DoubleArray, val sum: Double)
+
+    private val phases by lazy {
+        // Common ratios repeat after at most a few hundred output samples (e.g. 160 at 44.1k → 16k).
+        if (phaseCount <= 512 && kernelHalf <= 256.0) Array(phaseCount, ::kernel) else null
+    }
+
+    private fun kernel(phase: Int): Kernel {
+        val fraction = phase.toDouble() / phaseCount
+        val start = kotlin.math.ceil(fraction - kernelHalf).toInt()
+        val end = kotlin.math.floor(fraction + kernelHalf).toInt()
+        var sum = 0.0
+        val weights = DoubleArray(end - start + 1) { k ->
+            val distance = fraction - (start + k)
+            val w = coefficient(distance)
+            sum += w
+            w
+        }
+        return Kernel(start, weights, sum)
+    }
+
+    private fun coefficient(distance: Double): Double =
+        cutoff * sinc(cutoff * distance) * kaiserWindow(distance / kernelHalf)
+
+    private fun filterAt(x: FloatArray, center: Int, fraction: Double): Float {
+        val first = kotlin.math.ceil(fraction - kernelHalf).toInt()
+        val last = kotlin.math.floor(fraction + kernelHalf).toInt()
+        var sum = 0.0
+        var acc = 0.0
+        for (offset in first..last) {
+            val w = coefficient(fraction - offset)
+            val i = center + offset
+            if (i in x.indices) acc += x[i] * w
+            sum += w
+        }
+        return (if (sum != 0.0) acc / sum else acc).toFloat()
+    }
+
     fun resample(x: FloatArray): FloatArray {
         val outLen = (x.size.toLong() * dstRate / srcRate).toInt()
         val out = FloatArray(max(outLen, 1))
-        val invRatio = 1.0 / ratio
-
+        val table = phases
         for (i in 0 until outLen) {
-            // 输出第 i 个点对应源信号位置
-            val center = i * invRatio
-            val i0 = kotlin.math.ceil(center - kernelHalf).toInt()
-            val i1 = kotlin.math.floor(center + kernelHalf).toInt()
-            var acc = 0.0
-            var wsum = 0.0
-            var j = i0
-            while (j <= i1) {
-                val t = (center - j) / kernelHalf   // -1..1
-                val w = cutoff * sinc(cutoff * (center - j)) * kaiserWindow(t)
-                val s = if (j < 0 || j >= x.size) 0.0 else x[j].toDouble()
-                acc += s * w
-                wsum += w
-                j++
+            val position = i.toLong() * sourceStep
+            val phase = (position % phaseCount).toInt()
+            val center = (position / phaseCount).toInt()
+            if (table == null) {
+                out[i] = filterAt(x, center, phase.toDouble() / phaseCount)
+                continue
             }
-            out[i] = (if (wsum != 0.0) acc / wsum else acc).toFloat()
+            val filter = table[phase]
+            val first = center + filter.start
+            var acc = 0.0
+            for (k in maxOf(0, -first) until minOf(filter.weights.size, x.size - first)) {
+                acc += x[first + k] * filter.weights[k]
+            }
+            out[i] = (if (filter.sum != 0.0) acc / filter.sum else acc).toFloat()
         }
         return out
     }
@@ -62,14 +96,11 @@ class Resampler(val srcRate: Int, val dstRate: Int, tapsPerZero: Int = 16) {
     private fun kaiserWindow(t: Double): Double {
         val x = 1.0 - t * t
         if (x <= 0.0) return 0.0
-        return besselI0(beta * sqrt(x)) / besselI0(beta)
+        return besselI0(beta * sqrt(x)) / windowScale
     }
 
     companion object {
-        private fun kaiserBeta(atten: Double): Double {
-            // 经验式：8 dB 余量，atten ≈ 80 dB -> beta ≈ 8
-            return if (atten > 50) 0.1102 * (atten - 8.7) else 0.0
-        }
+        private tailrec fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
 
         private fun besselI0(x: Double): Double {
             var sum = 1.0
