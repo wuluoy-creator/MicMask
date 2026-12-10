@@ -23,7 +23,7 @@ import kotlin.math.max
  *
  * 输入：WAV 直接解析；mp3/m4a/aac/flac/ogg 走 MediaExtractor + MediaCodec 解码成 PCM。
  *       解码后统一下混为单声道，并重采样到 16k（HuBERT / RMVPE 的输入采样率）。
- * 输出：40k 单声道 WAV；优先落到系统「音乐/MicMask」，失败则落到应用外部私有目录。
+ * 输出：单声道 WAV，应用内保留一份，再尝试复制到系统「音乐/MicMask」。
  */
 object AudioIo {
 
@@ -220,57 +220,24 @@ object AudioIo {
             ?: emptyList()
     }
 
-    class SaveResult(val file: File, val displayPath: String, val mediaUri: Uri?)
+    class SaveResult(val file: File, val displayPath: String)
 
-    /** 保存 40k 单声道 WAV。总是先落本地文件（用于播放/分享），再尝试复制进系统「音乐/MicMask」。 */
-    fun saveWav(ctx: Context, samples: FloatArray, sampleRate: Int, baseName: String): SaveResult {
-        val bytes = buildWav(samples, sampleRate, 0.95f)
-        val fileName = "$baseName.wav"
-
-        val dir = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "output").also { it.mkdirs() }
-        val f = File(dir, fileName)
-        f.writeBytes(bytes)
-
-        var uri: Uri? = null
-        var display = f.absolutePath
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val values = ContentValues().apply {
-                    put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
-                    put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/MicMask")
-                    put(MediaStore.Audio.Media.IS_MUSIC, 1)
-                }
-                val u = ctx.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-                if (u != null) {
-                    ctx.contentResolver.openOutputStream(u)?.use { it.write(bytes) }
-                    uri = u
-                    display = tr("音乐/MicMask/{0}", fileName)
-                }
-            } catch (_: Exception) {
-            }
+    /** 先保存 App 内结果，再用同一个文件发布到「音乐/MicMask」。 */
+    fun saveWav(
+        ctx: Context, samples: FloatArray, sampleRate: Int, baseName: String,
+        normalize: Boolean = true, check: () -> Unit = {},
+    ): SaveResult {
+        val file = File(outputDir(ctx), "$baseName.wav")
+        try {
+            check()
+            Wav.write(file, samples, sampleRate, normalize = normalize)
+            check()
+            val display = copyToMusic(ctx, file, "audio/wav", check)
+            return SaveResult(file, display ?: file.absolutePath)
+        } catch (failure: Exception) {
+            file.delete()
+            throw failure
         }
-        return SaveResult(f, display, uri)
-    }
-
-    private fun buildWav(samples: FloatArray, sampleRate: Int, peak: Float): ByteArray {
-        var maxAbs = 1e-9f
-        for (s in samples) if (abs(s) > maxAbs) maxAbs = abs(s)
-        val gain = peak / maxAbs
-        val dataLen = samples.size * 2
-        val bb = ByteBuffer.allocate(44 + dataLen).order(ByteOrder.LITTLE_ENDIAN)
-        bb.put("RIFF".toByteArray(Charsets.US_ASCII)); bb.putInt(36 + dataLen)
-        bb.put("WAVE".toByteArray(Charsets.US_ASCII))
-        bb.put("fmt ".toByteArray(Charsets.US_ASCII)); bb.putInt(16)
-        bb.putShort(1); bb.putShort(1)
-        bb.putInt(sampleRate); bb.putInt(sampleRate * 2)
-        bb.putShort(2); bb.putShort(16)
-        bb.put("data".toByteArray(Charsets.US_ASCII)); bb.putInt(dataLen)
-        for (s in samples) {
-            val v = (s * gain).coerceIn(-1f, 1f)
-            bb.putShort((v * 32767f).toInt().toShort())
-        }
-        return bb.array()
     }
 
     // ---------------------------------------------------------------- 文件变声体验（P3）

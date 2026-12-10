@@ -345,13 +345,9 @@ internal class CoverProject(
     private fun converted(
         cache: Cache, key: VocalKey, input: CoverPcm, origin: Int, hubert: File, progress: Progress,
     ): CoverPcm {
-        val candidates = ModelStore.LIVE_NETG_ALL.asSequence().map { ModelStore.voiceFile(key.voice, it) }
-        val voice = candidates.mapNotNull { ModelStore.locate(context, it) }.firstOrNull()
-            ?: error(tr("请先导入或下载音色"))
+        val voice = ModelStore.voiceModel(context, key.voice) ?: error(tr("请先导入或下载音色"))
         cache.vocal?.takeIf { it.key == key }?.let { return it.track }
-        val index = if (key.settings.indexRate > 0f) {
-            ModelStore.locate(context, ModelStore.voiceFile(key.voice, ModelStore.LIVE_INDEX))
-        } else null
+        val index = if (key.settings.indexRate > 0f) ModelStore.voiceIndex(context, key.voice) else null
         val rmvpe = RmvpeStore.selected(context) ?: error(tr("RMVPE 模型不可用，请重新导入或检查存储空间"))
         val engine = VcEngine(emptyList(), hubert, rmvpe, voice to index)
         val vocal = pcm("converted.pcm", 1)

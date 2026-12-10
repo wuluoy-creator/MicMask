@@ -1493,5 +1493,17 @@
   "使用已有的主唱干声，可另加伴奏": "Use an isolated lead vocal, with an optional backing track.",
   "立体声 · %.1f 秒": "Stereo · %.1f s",
   "变声音色": "Target voice",
-  "试听换声片段": "Play converted preview"
+  "试听换声片段": "Play converted preview",
+  "保存结果": "Saving result",
+  "删除后可重新下载或导入句级模型。": "You can download or import the sentence model again after deleting it.",
+  "导入音色、管理句级模型与释放内存": "Import voices, manage the sentence model, or free model memory",
+  "应用于下次直接变声的试听和导出": "Applies to playback and exports from the next direct conversion",
+  "当前音色没有检索索引": "The selected voice has no retrieval index",
+  "检索、推理线程与后期处理": "Retrieval, inference threads, and post-processing",
+  "模型管理": "Manage models",
+  "正在转换，完成后再删": "Wait for conversion to finish before deleting",
+  "缺少基础模型": "Base models are missing",
+  "试听变声": "Play converted audio",
+  "输出音色": "Output sound",
+  "zip、.pth、.index、.onnx 或 .bin": "ZIP, .pth, .index, .onnx, or .bin"
 }

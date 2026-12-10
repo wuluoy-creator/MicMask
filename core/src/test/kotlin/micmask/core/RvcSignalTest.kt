@@ -37,6 +37,21 @@ class RvcSignalTest {
         assertArrayEquals(contour, Rmvpe.correctSingingOctaves(contour), 0f)
     }
 
+    @Test fun fileSpeechUsesTheLivePitchMappingWhileSingingUsesItsOwnContour() {
+        val curve = listOf(0f, 0f, 0f, 0f, 0f, 6f)
+        val track = floatArrayOf(0f, 200f, 400f, 202f, 0f, 800f)
+        val aligned = alignF0ToHubert(track, 5)
+        val settings = RvcConfig(pitchShift = 4.7f, speechPitchCurve = curve)
+        val (coarse, fine) = settings.preparePitch(track, 5)
+        val (expectedCoarse, expectedFine) = Rmvpe.speechF0ToPitch(aligned, 4.7f, curve)
+        assertArrayEquals(expectedCoarse, coarse)
+        assertArrayEquals(expectedFine, fine, 0f)
+
+        val singing = alignF0ToHubert(Rmvpe.correctSingingOctaves(track), 5)
+        assertArrayEquals(Rmvpe.f0ToPitch(singing, 4.7f).second,
+            settings.copy(singing = true).preparePitch(track, 5).second, 0f)
+    }
+
     @Test fun retrievalProtectionKeepsUnvoicedFramesAndEasesTheVoicedEdge() {
         val f0 = floatArrayOf(200f, 200f, 0f, 0f, 201f, 201f)
         val mixed = FloatArray(f0.size) { 1f }

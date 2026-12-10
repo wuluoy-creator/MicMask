@@ -107,7 +107,11 @@ object ModelStore {
     fun voiceFiles(ctx: Context, v: String): List<File> = candidateDirs(ctx).flatMap { d ->
         d.listFiles()?.filter { it.isFile && (VOICE_RE.matchEntire(it.name) ?: INDEX_RE.matchEntire(it.name))?.groupValues?.get(1) == v } ?: emptyList()
     }
-    fun hasIndex(ctx: Context, v: String) = locate(ctx, voiceFile(v, LIVE_INDEX)) != null
+    fun voiceModel(ctx: Context, voice: String): File? = LIVE_NETG_ALL.asSequence()
+        .mapNotNull { locate(ctx, voiceFile(voice, it)) }.firstOrNull()
+
+    fun voiceIndex(ctx: Context, voice: String): File? = locate(ctx, voiceFile(voice, LIVE_INDEX))
+    fun hasIndex(ctx: Context, v: String) = voiceIndex(ctx, v) != null
     fun voiceSize(ctx: Context, v: String): Long = voiceFiles(ctx, v).sumOf { it.length() }
     /** 删除音色：删文件 + 测速缓存 + 别名 */
     fun deleteVoice(ctx: Context, v: String): Int {

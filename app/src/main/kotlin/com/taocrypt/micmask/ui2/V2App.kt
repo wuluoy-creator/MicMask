@@ -216,7 +216,7 @@ private enum class SubScreen(val title: () -> String) {
     OVERLAY({ tr("悬浮窗") }),
     REPOSITORY({ tr("模型仓库") }),
     REPO_SOURCES({ tr("仓库管理") }),
-    FILE_MODELS({ tr("句级模型") }),
+    FILE_MODELS({ tr("模型管理") }),
     FILE_PARAMS({ tr("文件变声参数") }),
     THEME({ tr("外观") }),
     TROUBLESHOOT({ tr("故障排查") }),
@@ -339,7 +339,8 @@ fun V2App(vm: MainViewModel) {
                             SubScreen.OVERLAY -> OverlaySettings(vm, st)
                             SubScreen.REPOSITORY -> RepositoryPage(vm, st) { open(SubScreen.REPO_SOURCES) }
                             SubScreen.REPO_SOURCES -> SettingsPanel { RepoSetting(vm, st) }
-                            SubScreen.FILE_MODELS -> FileModelsPage(vm, st) { open(SubScreen.REPO_SOURCES) }
+                            SubScreen.FILE_MODELS -> FileModelsPage(vm, st,
+                                openRepository = { open(SubScreen.REPOSITORY) }, openRepos = { open(SubScreen.REPO_SOURCES) })
                             SubScreen.FILE_PARAMS -> FileParamsPage(vm, st)
                             SubScreen.THEME -> ThemePage(ui)
                             SubScreen.TROUBLESHOOT -> TroubleshootPage(vm, ::open)
@@ -729,37 +730,9 @@ private fun LazyListScope.voicePage(
         SmallTitle(tr("音高与音量"))
         Card(Modifier.fillMaxWidth().padding(PagePad)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                var pitchInput by remember { mutableStateOf(false) }
-                val pitch = st.aiPitch
-                val semitones = pitch.semitones
-                val setSemitones: (Float) -> Unit = { vm.setAiPitch(pitch.copy(semitones = it)) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("动态智能变调"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                    Text(tr("{0} 半音", fmtSigned(semitones)),
-                        color = Summary, modifier = Modifier.clickable { pitchInput = true })
-                }
-                Slider(value = semitones.coerceIn(-24f, 24f), onValueChange = { setSemitones(snapTo(it, 0.1f)) }, valueRange = -24f..24f)
-                if (kotlin.math.abs(semitones) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error)
-                if (pitchInput) NumberInputDialog(tr("音高偏移"), tr("半音"), semitones, -24f, 24f, 0.1f, { pitchInput = false }, setSemitones)
-                CurveEditor(
-                    values = pitch.pitchCurve,
-                    minValue = -6f,
-                    maxValue = 6f,
-                    step = 0.5f,
-                    labels = LivePitch.CURVE_HZ.map { "${it.toInt()} Hz" },
-                    unit = " st",
-                    description = tr("音高曲线。横轴为原声基频 Hz，纵轴为音高微调半音。拖动节点调整。"),
-                ) { values -> vm.setAiPitch(pitch.copy(pitchCurve = values)) }
-                SchedChips(
-                    listOf(
-                        PitchCurvePreset.FLAT.offsets to tr("平直"),
-                        PitchCurvePreset.SOFT.offsets to tr("柔和"),
-                        PitchCurvePreset.EXPRESSIVE.offsets to tr("起伏增强"),
-                    ),
-                    pitch.pitchCurve,
-                ) { values -> vm.setAiPitch(pitch.copy(pitchCurve = values)) }
-                Text(tr("滑块设定半音基准，拖动曲线节点微调对应基频的偏移。"), fontSize = 12.sp, color = Summary)
-                Column { GainBody(vm, st.aiGain) }
+                VoicePitchControls(st.aiPitch, onChange = vm::setAiPitch)
+                VoiceGainControls(st.aiGain, onChange = vm::setAiGain)
+                Text(tr("对方听着太小声就调高；声音发炸、破音就调低。开着变声也能实时调。高增益时输出由限幅器压住峰值，不会硬削波。点数值可直接输入。"), fontSize = 12.sp, color = Summary)
             }
         }
     }
@@ -775,19 +748,55 @@ private fun LazyListScope.voicePage(
 }
 
 @Composable
-private fun GainBody(vm: MainViewModel, db: Float) {
-            var input by remember { mutableStateOf(false) }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(tr("音量增益"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                // 第 6 轮：−24 ~ +24 dB、0.5 dB；点数值可直接输入
-                Text("${fmtSigned(db)} dB", color = Summary, modifier = Modifier.clickable { input = true })
-                if (db != 0f) Text(tr("  重置"), fontSize = 13.sp, color = MiuixTheme.colorScheme.primary,
-                    modifier = Modifier.clickable { vm.setAiGain(0f) })
-            }
-            Slider(value = db, onValueChange = { vm.setAiGain(snapTo(it, 0.5f)) },
-                valueRange = com.taocrypt.micmask.GAIN_MIN..com.taocrypt.micmask.GAIN_MAX)
-            Text(tr("对方听着太小声就调高；声音发炸、破音就调低。开着变声也能实时调。高增益时输出由限幅器压住峰值，不会硬削波。点数值可直接输入。"), fontSize = 12.sp, color = Summary)
-            if (input) NumberInputDialog(tr("音量增益"), "dB", db, com.taocrypt.micmask.GAIN_MIN, com.taocrypt.micmask.GAIN_MAX, 0.5f, { input = false }) { vm.setAiGain(it) }
+internal fun VoicePitchControls(pitch: LivePitch, enabled: Boolean = true, onChange: (LivePitch) -> Unit) {
+    var pitchInput by remember { mutableStateOf(false) }
+    val semitones = pitch.semitones
+    val setSemitones: (Float) -> Unit = { onChange(pitch.copy(semitones = it)) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(tr("动态智能变调"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+        Text(tr("{0} 半音", fmtSigned(semitones)), color = Summary,
+            modifier = Modifier.clickable(enabled = enabled) { pitchInput = true })
+    }
+    Slider(value = semitones.coerceIn(-24f, 24f), onValueChange = { setSemitones(snapTo(it, 0.1f)) },
+        valueRange = -24f..24f, enabled = enabled)
+    if (kotlin.math.abs(semitones) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"),
+        fontSize = 12.sp, color = MiuixTheme.colorScheme.error)
+    if (pitchInput && enabled) NumberInputDialog(tr("音高偏移"), tr("半音"), semitones, -24f, 24f, 0.1f, { pitchInput = false }, setSemitones)
+    CurveEditor(
+        values = pitch.pitchCurve,
+        minValue = -6f,
+        maxValue = 6f,
+        step = 0.5f,
+        labels = LivePitch.CURVE_HZ.map { "${it.toInt()} Hz" },
+        unit = " st",
+        description = tr("音高曲线。横轴为原声基频 Hz，纵轴为音高微调半音。拖动节点调整。"),
+        enabled = enabled,
+    ) { values -> onChange(pitch.copy(pitchCurve = values)) }
+    SchedChips(
+        listOf(
+            PitchCurvePreset.FLAT.offsets to tr("平直"),
+            PitchCurvePreset.SOFT.offsets to tr("柔和"),
+            PitchCurvePreset.EXPRESSIVE.offsets to tr("起伏增强"),
+        ),
+        pitch.pitchCurve,
+        enabled = enabled,
+    ) { values -> onChange(pitch.copy(pitchCurve = values)) }
+    Text(tr("滑块设定半音基准，拖动曲线节点微调对应基频的偏移。"), fontSize = 12.sp, color = Summary)
+}
+
+@Composable
+internal fun VoiceGainControls(db: Float, enabled: Boolean = true, onChange: (Float) -> Unit) {
+    var input by remember { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(tr("音量增益"), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+        Text("${fmtSigned(db)} dB", color = Summary, modifier = Modifier.clickable(enabled = enabled) { input = true })
+        if (db != 0f) Text(tr("  重置"), fontSize = 13.sp, color = MiuixTheme.colorScheme.primary,
+            modifier = Modifier.clickable(enabled = enabled) { onChange(0f) })
+    }
+    Slider(value = db, onValueChange = { onChange(snapTo(it, 0.5f)) },
+        valueRange = com.taocrypt.micmask.GAIN_MIN..com.taocrypt.micmask.GAIN_MAX, enabled = enabled)
+    if (input && enabled) NumberInputDialog(tr("音量增益"), "dB", db, com.taocrypt.micmask.GAIN_MIN, com.taocrypt.micmask.GAIN_MAX,
+        0.5f, { input = false }, onChange)
 }
 
 @Composable
@@ -1093,13 +1102,13 @@ private fun SchedDiag(vm: MainViewModel, st: UiState) {
 
 /** 一组互斥的快捷选项。 */
 @Composable
-private fun <T> SchedChips(items: List<Pair<T, String>>, sel: T, onPick: (T) -> Unit) {
+private fun <T> SchedChips(items: List<Pair<T, String>>, sel: T, enabled: Boolean = true, onPick: (T) -> Unit) {
     Row(Modifier.fillMaxWidth().selectableGroup().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items.forEach { (i, t) ->
             val on = sel == i
             Box(Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
                 .background(if (on) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.secondaryContainer)
-                .selectable(selected = on, role = Role.RadioButton, onClick = { onPick(i) })
+                .selectable(selected = on, enabled = enabled, role = Role.RadioButton, onClick = { onPick(i) })
                 .defaultMinSize(minHeight = 48.dp).padding(4.dp), contentAlignment = Alignment.Center) {
                 Text(t, fontSize = 12.sp, textAlign = TextAlign.Center,
                     color = if (on) MiuixTheme.colorScheme.onPrimary else MiuixTheme.colorScheme.onSecondaryContainer)

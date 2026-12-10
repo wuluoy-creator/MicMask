@@ -8,12 +8,13 @@ import java.nio.FloatBuffer
 import java.nio.LongBuffer
 import java.util.Random
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 
 /** Installed MicMask streaming models emit the last part of their window. w-okada models emit it all. */
-data class CoverVocoder(val sampleRate: Int, val features: Int, val outputFrames: Int? = null)
+data class VoiceVocoder(val sampleRate: Int, val features: Int, val outputFrames: Int? = null)
 
 data class RvcConfig(
     /** 输出采样率。net_g 固定输出 40k，如需其它采样率由上层再重采样 */
@@ -36,7 +37,17 @@ data class RvcConfig(
     val captureDebug: Boolean = false,
     val singing: Boolean = false,
     val indexProbes: Int = 1,
-)
+    /** Non-null selects the speech F0 mapping, including when all nodes are flat. */
+    val speechPitchCurve: List<Float>? = null,
+) {
+    internal fun preparePitch(f0: FloatArray, featureFrames: Int): Pair<LongArray, FloatArray> {
+        val contour = if (singing) Rmvpe.correctSingingOctaves(f0) else f0
+        val aligned = alignF0ToHubert(contour, featureFrames)
+        val curve = speechPitchCurve
+        return if (!singing && curve != null) Rmvpe.speechF0ToPitch(aligned, pitchShift, curve)
+        else Rmvpe.f0ToPitch(aligned, pitchShift)
+    }
+}
 
 /**
  * RVC 离线转换管线（全 ONNX / INT8）。与 tools/onnx_infer.py 一一对应：
@@ -55,7 +66,7 @@ class RvcPipeline(
     private val hubert: OrtSession,
     private val rmvpe: OrtSession,
     private val index: FaissIvfIndex?,
-    private val cover: CoverVocoder? = null,
+    private val voice: VoiceVocoder? = null,
     private val onProgress: (stage: String, pct: Float) -> Unit = { _, _ -> },
 ) {
 
@@ -67,20 +78,20 @@ class RvcPipeline(
     /** net_g 的固定块长（帧），来自模型输入的静态维度 */
     val blockFrames: Int by lazy {
         val info = netG.inputInfo.getValue(nPhone).info as TensorInfo
-        if (cover != null && cover.outputFrames == null) 256 else info.shape[1].toInt()
+        if (voice != null && voice.outputFrames == null) 256 else info.shape[1].toInt()
     }
 
     /**
      * net_g 的输入名。⚠️ 不能依赖 inputInfo 这个 Map 的迭代顺序，
      * 必须按名字取；名字不对会让波形整段跑偏（特征却完全对得上）。
      */
-    private val compat = cover != null && cover.outputFrames == null
+    private val compat = voice != null && voice.outputFrames == null
     private val nPhone = pickName(netG, if (compat) "feats" else "phone", 0)
-    private val nLens = if (cover == null) pickName(netG, "phone_lengths", 1) else "p_len"
+    private val nLens = if (voice == null) pickName(netG, "phone_lengths", 1) else "p_len"
     private val nPitch = pickName(netG, "pitch", 2)
     private val nPitchf = pickName(netG, "pitchf", 3)
-    private val nSid = if (cover == null) pickName(netG, "ds", 4) else "sid"
-    private val nRnd = if (cover == null) pickName(netG, "rnd", 5) else ""
+    private val nSid = if (voice == null) pickName(netG, "ds", 4) else "sid"
+    private val nRnd = if (voice == null) pickName(netG, "rnd", 5) else ""
 
     fun resolvedNetGInputs(): Map<String, String> = linkedMapOf(
         "phone" to nPhone,
@@ -152,10 +163,8 @@ class RvcPipeline(
         }
 
         // ---------- 5. f0 -> pitch / pitchf ----------
-        val contour = if (cfg.singing) Rmvpe.correctSingingOctaves(f0) else f0
-        val alignedF0 = alignF0ToHubert(contour, cur.size)
-        val (pitch, pitchf) = Rmvpe.f0ToPitch(alignedF0, cfg.pitchShift)
-        val tf = alignedF0.size
+        val (pitch, pitchf) = cfg.preparePitch(f0, cur.size)
+        val tf = pitchf.size
         if (cap) {
             debug["pitch"] = pitch
             debug["pitchf"] = pitchf
@@ -178,7 +187,7 @@ class RvcPipeline(
         // ---------- 7. net_g 分块推理 ----------
         onProgress("合成波形", 0.6f)
         t = System.nanoTime()
-        val out = if (cover != null) runCoverNetG(finalFeats, pitch, pitchf, cover)
+        val out = if (voice != null) runVoiceNetG(finalFeats, pitch, pitchf, voice)
             else runNetG(finalFeats, pitch, pitchf, cfg, tf)
         timings["netg"] = (System.nanoTime() - t) / 1_000_000
 
@@ -192,9 +201,9 @@ class RvcPipeline(
 
     private fun runHubert(x: FloatArray): Array<FloatArray> {
         val inName = pickName(hubert, "source", 0)
-        val channels = cover?.features?.toLong() ?: (netG.inputInfo[nPhone]?.info as? TensorInfo)?.shape?.lastOrNull()
+        val channels = voice?.features?.toLong() ?: (netG.inputInfo[nPhone]?.info as? TensorInfo)?.shape?.lastOrNull()
         val head = if (channels == 256L) "feat9" else "feat"
-        if (cover != null) require(head in hubert.outputNames) { "HuBERT: missing $head" }
+        if (voice != null) require(head in hubert.outputNames) { "HuBERT: missing $head" }
         val outName = head.takeIf(hubert.outputNames::contains) ?: hubert.outputNames.first()
         OnnxTensor.createTensor(env, FloatBuffer.wrap(x), longArrayOf(1, x.size.toLong())).use { tin ->
             hubert.run(mapOf(inName to tin), setOf(outName)).use { res ->
@@ -230,8 +239,8 @@ class RvcPipeline(
         }
     }
 
-    private fun runCoverNetG(feats: Array<FloatArray>, pitch: LongArray, pitchf: FloatArray,
-                             voice: CoverVocoder): FloatArray {
+    private fun runVoiceNetG(feats: Array<FloatArray>, pitch: LongArray, pitchf: FloatArray,
+                             voice: VoiceVocoder): FloatArray {
         val frameSize = voice.sampleRate / 100
         val window = blockFrames
         val emit = voice.outputFrames ?: (window - 32)
@@ -264,7 +273,7 @@ class RvcPipeline(
                     fine[i] = 0f
                 }
             }
-            val waveform = runCoverBlock(phone, coarse, fine, voice.features)
+            val waveform = runVoiceBlock(phone, coarse, fine, voice.features)
             val crop = if (compat) left * frameSize else 0
             val end = minOf(start + emit, feats.size)
             val count = (end - start) * frameSize
@@ -299,7 +308,7 @@ class RvcPipeline(
         return output
     }
 
-    private fun runCoverBlock(phone: FloatArray, pitch: LongArray, pitchf: FloatArray, width: Int): FloatArray {
+    private fun runVoiceBlock(phone: FloatArray, pitch: LongArray, pitchf: FloatArray, width: Int): FloatArray {
         val frames = pitch.size.toLong()
         val shape = longArrayOf(1, frames)
         val inputs = LinkedHashMap<String, OnnxTensor>()
@@ -432,7 +441,12 @@ class RvcPipeline(
                 }
             }
         } finally {
-            pool?.shutdown()
+            // A cancelled progress callback can leave sibling ORT runs in flight.
+            // Drain them before the caller can close or reuse the session.
+            pool?.let {
+                it.shutdown()
+                it.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)
+            }
         }
 
         if (cap) {

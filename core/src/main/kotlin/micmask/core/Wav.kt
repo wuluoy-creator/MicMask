@@ -83,10 +83,12 @@ object Wav {
     }
 
     /** 写 16-bit PCM 单声道 WAV */
-    fun write(file: File, samples: FloatArray, sampleRate: Int, peak: Float = 0.95f) {
-        var maxAbs = 1e-12f
-        for (s in samples) if (abs(s) > maxAbs) maxAbs = abs(s)
-        val gain = peak / maxAbs
+    fun write(file: File, samples: FloatArray, sampleRate: Int, peak: Float = 0.95f, normalize: Boolean = true) {
+        val gain = if (normalize) {
+            var maxAbs = 1e-12f
+            for (s in samples) maxAbs = maxOf(maxAbs, abs(s))
+            peak / maxAbs
+        } else 1f
 
         val dataLen = samples.size * 2
         val bb = ByteBuffer.allocate(44 + dataLen).order(ByteOrder.LITTLE_ENDIAN)

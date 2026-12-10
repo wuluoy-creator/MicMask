@@ -3,7 +3,7 @@ package com.taocrypt.micmask
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
-import micmask.core.CoverVocoder
+import micmask.core.VoiceVocoder
 import org.json.JSONObject
 import micmask.core.FaissIvfIndex
 import micmask.core.RvcConfig
@@ -16,8 +16,7 @@ import java.nio.ByteOrder
 /**
  * 端侧推理引擎：持有三件套 ONNX 会话，跑完整 RVC 管线。
  *
- * 只有一次性的会话加载 + 一次 convert，天然是「离线批处理」语义；
- * 实时变声（AAudio 低延迟）会走另一条 native 通路，这里不做。
+ * 句级模型和已安装音色都可离线分块合成。会话在多次转换间复用。
  *
  * [modelDirs] 按优先级排列，逐个目录找同名文件（外部私有目录 / 内部私有目录）。
  */
@@ -114,8 +113,8 @@ class VcEngine(
         L.i("load net_g: ${fNetG.absolutePath} (${fNetG.length() / 1048576} MB)")
         netG = env.createSession(fNetG.absolutePath, netGOpts)
 
-        val cover = selectedVoice?.let { coverVocoder(netG!!) }
-        if (cover != null) sampleRate = cover.sampleRate
+        val voice = selectedVoice?.let { voiceVocoder(netG!!) }
+        if (voice != null) sampleRate = voice.sampleRate
         if (withIndex) {
             val idxFile = if (selectedVoice != null) selectedVoice.second else modelDirs.asSequence().map { File(it, ModelStore.INDEX) }
                 .firstOrNull { it.exists() && it.length() > 1024 }
@@ -124,7 +123,7 @@ class VcEngine(
                 L.i("load index: ${idxFile.absolutePath}")
                 try {
                     index = FaissIvfIndex.load(idxFile).also {
-                        if (cover != null) require(it.d == cover.features) { "Incompatible RVC index" }
+                        if (voice != null) require(it.d == voice.features) { "Incompatible RVC index" }
                     }
                 } catch (t: Throwable) {
                     L.e("index 加载失败，退化为不使用检索", t)
@@ -136,12 +135,12 @@ class VcEngine(
             }
         }
 
-        pipeline = RvcPipeline(env, netG!!, hubert!!, rmvpe!!, index, cover) { st, pc -> prog(st, pc) }
+        pipeline = RvcPipeline(env, netG!!, hubert!!, rmvpe!!, index, voice) { st, pc -> prog(st, pc) }
         L.i("engine ready in ${System.currentTimeMillis() - t0} ms (index=${index != null})")
         onLog(tr("模型就绪"))
     }
 
-    private fun coverVocoder(session: OrtSession): CoverVocoder {
+    private fun voiceVocoder(session: OrtSession): VoiceVocoder {
         val compat = "feats" in session.inputNames
         val metadata = JSONObject(session.metadata.customMetadata[if (compat) "metadata" else "micmask"] ?: "{}")
         val input = session.inputInfo[if (compat) "feats" else "phone"]?.info as? TensorInfo
@@ -150,7 +149,7 @@ class VcEngine(
         if (compat) {
             val rate = metadata.optInt("samplingRate", 40000)
             require(rate in 16000..48000 && rate % 100 == 0) { tr("音色采样率不受支持") }
-            return CoverVocoder(rate, features)
+            return VoiceVocoder(rate, features)
         }
         val rate = metadata.optInt("srOut", 48000)
         require(rate in 16000..48000 && rate % 100 == 0) { tr("音色采样率不受支持") }
@@ -158,7 +157,7 @@ class VcEngine(
         val frames = metadata.optInt("outFrames", (output.shape.last() / (rate / 100)).toInt())
         val window = input?.shape?.getOrNull(1)?.toInt() ?: 0
         require(frames in 2..window) { tr("无法识别音色的输出长度") }
-        return CoverVocoder(rate, features, frames)
+        return VoiceVocoder(rate, features, frames)
     }
 
     /**
@@ -256,7 +255,7 @@ class VcEngine(
         try { netG?.close() } catch (_: Exception) {}
         try { hubert?.close() } catch (_: Exception) {}
         try { rmvpe?.close() } catch (_: Exception) {}
-        netG = null; hubert = null; rmvpe = null; pipeline = null
+        netG = null; hubert = null; rmvpe = null; pipeline = null; index = null
         sessionOptions.forEach { it.close() }
         sessionOptions.clear()
     }

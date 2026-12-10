@@ -11,6 +11,7 @@ import top.yukonga.miuix.kmp.basic.Checkbox
 import android.content.Context
 import android.content.Intent
 import android.media.MediaPlayer
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -74,20 +75,42 @@ internal class ClipPlayer {
     var playingKey: String? by mutableStateOf(null)
         private set
     private var mp: MediaPlayer? = null
-    fun toggle(ctx: Context, key: String, file: File) {
-        if (playingKey == key) { stop(); return }
+    fun toggle(ctx: Context, key: String, file: File) = toggle(ctx, key) { it.setDataSource(file.absolutePath) }
+
+    fun toggle(ctx: Context, key: String, uri: Uri) = toggle(ctx, key) { it.setDataSource(ctx, uri) }
+
+    private fun toggle(ctx: Context, key: String, setSource: (MediaPlayer) -> Unit) {
+        if (isPlaying(key)) { stop(); return }
         stop()
         try {
-            val p = MediaPlayer()
-            p.setDataSource(file.absolutePath); p.prepare()
-            p.setOnCompletionListener { if (playingKey == key) playingKey = null }
-            p.start(); mp = p; playingKey = key
-        } catch (t: Throwable) {
-            Toast.makeText(ctx, tr("播放失败：{0}", t.message), Toast.LENGTH_SHORT).show()
+            val player = MediaPlayer()
+            mp = player
+            playingKey = key
+            setSource(player)
+            player.setOnPreparedListener { if (mp === it) it.start() }
+            player.setOnCompletionListener { if (mp === it) stop() }
+            player.setOnErrorListener { failed, what, extra ->
+                if (mp === failed) {
+                    stop()
+                    Toast.makeText(ctx, tr("播放失败：{0}", "$what/$extra"), Toast.LENGTH_SHORT).show()
+                }
+                true
+            }
+            player.prepareAsync()
+        } catch (failure: Exception) {
+            stop()
+            Toast.makeText(ctx, tr("播放失败：{0}", failure.message), Toast.LENGTH_SHORT).show()
         }
     }
+
     fun isPlaying(key: String) = playingKey == key
-    fun stop() { runCatching { mp?.release() }; mp = null; playingKey = null }
+
+    fun stop() {
+        val previous = mp
+        mp = null
+        playingKey = null
+        runCatching { previous?.release() }
+    }
 }
 
 /** 带标题、数值和说明的滑块 */
@@ -147,6 +170,8 @@ internal fun FilePage(
     var resList by remember { mutableStateOf<List<File>?>(null) }
     var expOpen by remember { mutableStateOf<File?>(null) }
     val wave by vm.srcWave.collectAsState()
+    val source = vm.fileSourceUri().takeIf { !singing && st.srcInfo != null && st.srcLoading == null }
+    LaunchedEffect(source) { if (clip.isPlaying("source")) clip.stop() }
 
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = if (showCoverProgress) 8.dp else bottom)) {
@@ -204,10 +229,16 @@ internal fun FilePage(
                         Text(when { st.recLevel > 0.95f -> tr("音量偏大，可能削波"); st.recLevel < 0.12f -> tr("声音太小，靠近一点"); else -> tr("电平正常") },
                             fontSize = 12.sp, color = Dim)
                     }
-                    if (!st.recording && st.recFile != null) {
+                    if (source != null && !st.recording) {
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(if (clip.isPlaying("source")) tr("停止") else tr("试听原声"),
+                            onClick = { clip.toggle(ctx, "source", source) }, enabled = editable, modifier = Modifier.fillMaxWidth())
+                    }
+                    val recording = st.recFile
+                    if (!st.recording && recording != null && source != Uri.fromFile(recording)) {
                         Spacer(Modifier.height(6.dp))
                         TextButton(if (clip.isPlaying("rec")) tr("停止") else tr("试听录音 %.1f 秒").format(st.recSeconds),
-                            onClick = { clip.toggle(ctx, "rec", st.recFile!!) }, modifier = Modifier.fillMaxWidth())
+                            onClick = { clip.toggle(ctx, "rec", recording) }, enabled = editable, modifier = Modifier.fillMaxWidth())
                     }
                 }
                 if (singing) CoverInputOptions(project, cover, editable, clip)
@@ -216,21 +247,36 @@ internal fun FilePage(
             if (singing) {
                 CoverControls(project, cover, st, editable, clip)
             } else {
+                val choices = listOf<String?>(null) + st.liveVoices + listOfNotNull(st.fileVoice?.takeUnless { it in st.liveVoices })
                 SmallTitle(tr("转换设置"))
                 Card(Modifier.fillMaxWidth().padding(Pad2)) {
-                    ArrowPreference(title = tr("句级模型"), summary = when {
-                        st.dlId == "file" -> tr("下载中 {0}%", (st.dlProgress * 100).toInt())
-                        st.loadingEngine -> tr("加载中…")
-                        st.engineLoaded || st.modelsReady -> tr("模型已就绪")
-                        else -> tr("先导入或下载句级模型")
-                    }, onClick = openModels)
-                    // 第 6 轮：±24 半音、精度 0.1；点数值可直接输入
-                    var pitchInput by remember { mutableStateOf(false) }
-                    LabeledSlider(tr("变调"), tr("{0} 半音", fmtSigned(st.pitchShift)), tr("男声转女声一般 +8 ~ +12"), st.pitchShift, -24f..24f, onValueClick = { pitchInput = true }) { vm.setPitch(snapTo(it, 0.1f)) }
-                    if (pitchInput) NumberInputDialog(tr("变调"), tr("半音"), st.pitchShift, -24f, 24f, 0.1f, { pitchInput = false }) { vm.setPitch(it) }
-                    if (kotlin.math.abs(st.pitchShift) > 12f) Text(tr("超过 ±12 半音：音高超出模型常见范围，可能失真、发虚"), fontSize = 12.sp, color = MiuixTheme.colorScheme.error,
-                        modifier = Modifier.padding(horizontal = 16.dp))
-                    ArrowPreference(title = tr("文件变声参数"), summary = tr("检索、无声段保护与推理线程"), onClick = openParams)
+                    WindowDropdownPreference(
+                        items = choices.map { it?.let(vm::voiceLabel) ?: tr("句级模型") },
+                        selectedIndex = choices.indexOf(st.fileVoice),
+                        title = tr("变声音色"),
+                        summary = when {
+                            st.loadingEngine -> tr("加载中…")
+                            st.fileReady -> tr("模型已就绪")
+                            st.fileVoice == null -> tr("先导入或下载句级模型")
+                            st.fileVoice !in st.liveVoices -> tr("请先导入或下载音色")
+                            else -> tr("缺少基础模型")
+                        },
+                        enabled = editable && choices.size > 1,
+                        onSelectedIndexChange = { vm.selectFileVoice(choices[it]) },
+                    )
+                    ArrowPreference(title = tr("模型管理"),
+                        summary = if (st.dlId == "file") tr("下载中 {0}%", (st.dlProgress * 100).toInt())
+                            else tr("导入音色、管理句级模型与释放内存"),
+                        enabled = editable, onClick = openModels)
+                }
+                SmallTitle(tr("音高与音量"))
+                Card(Modifier.fillMaxWidth().padding(Pad2)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        VoicePitchControls(st.filePitch, enabled = editable, onChange = vm::setFilePitch)
+                        VoiceGainControls(st.fileGain, enabled = editable, onChange = vm::setFileGain)
+                    }
+                    ArrowPreference(title = tr("文件变声参数"), summary = tr("检索、推理线程与后期处理"),
+                        enabled = editable, onClick = openParams)
                 }
             }
 
@@ -248,7 +294,7 @@ internal fun FilePage(
                         singing -> tr("生成翻唱")
                         else -> tr("开始变声")
                     }, onClick = { clip.stop(); vm.convert() },
-                        enabled = editable && (if (singing) cover.ready else st.srcInfo != null && (st.modelsReady || st.engineLoaded)),
+                        enabled = editable && (if (singing) cover.ready else st.srcInfo != null && st.fileReady),
                         modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
                     if (st.busy && st.srcLoading == null) {
                         Spacer(Modifier.height(10.dp))
@@ -273,8 +319,9 @@ internal fun FilePage(
                         }
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(if (clip.isPlaying("res")) tr("停止") else tr("试听"), onClick = { clip.toggle(ctx, "res", rf) }, enabled = !cover.busy, modifier = Modifier.weight(1f))
-                            TextButton(tr("导出"), onClick = { expOpen = rf }, enabled = !cover.busy, modifier = Modifier.weight(1f))
+                            TextButton(if (clip.isPlaying("res")) tr("停止") else if (singing) tr("试听") else tr("试听变声"),
+                                onClick = { clip.toggle(ctx, "res", rf) }, enabled = !busy, modifier = Modifier.weight(1f))
+                            TextButton(tr("导出"), onClick = { expOpen = rf }, enabled = !busy, modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -323,7 +370,7 @@ internal fun FilePage(
                         Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(RoundedCornerShape(14.dp))
                             .background(if (on) MiuixTheme.colorScheme.primary.copy(alpha = 0.12f) else MiuixTheme.colorScheme.secondaryContainer)
                             .combinedClickable(
-                                onClick = { if (picking) sel = if (on) sel - f else sel + f else { vm.useResult(f); resList = null } },
+                                onClick = { if (picking) sel = if (on) sel - f else sel + f else { clip.stop(); vm.useResult(f); resList = null } },
                                 onLongClick = { picking = true; sel = sel + f })
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -397,7 +444,7 @@ internal fun FilePage(
 }
 
 @Composable
-internal fun FileModelsPage(vm: MainViewModel, st: UiState, openRepos: () -> Unit) {
+internal fun FileModelsPage(vm: MainViewModel, st: UiState, openRepository: () -> Unit, openRepos: () -> Unit) {
     val hasRepo = st.repos.any { it.on }
     LaunchedEffect(hasRepo) { if (hasRepo) vm.refreshRepo() }
     val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -418,7 +465,8 @@ internal fun FileModelsPage(vm: MainViewModel, st: UiState, openRepos: () -> Uni
             }
             if (st.engineLoaded) ArrowPreference(title = tr("释放模型内存"),
                 summary = tr("下次转换时自动加载"), enabled = idle, onClick = { vm.unloadEngine() })
-            ArrowPreference(title = tr("导入模型"), summary = tr("zip 或 .onnx / .bin"), enabled = idle && st.dlId == null,
+            ArrowPreference(title = tr("模型仓库"), enabled = idle, onClick = openRepository)
+            ArrowPreference(title = tr("导入模型"), summary = tr("zip、.pth、.index、.onnx 或 .bin"), enabled = idle && st.dlId == null,
                 onClick = { modelPicker.launch(arrayOf("*/*")) })
             val delBytes = remember(st.modelItems) { vm.fileModelBytes() }
             if (delBytes > 0) ArrowPreference(title = tr("删除句级模型"),
@@ -442,7 +490,7 @@ internal fun FileModelsPage(vm: MainViewModel, st: UiState, openRepos: () -> Uni
 
     }
     if (delFileOpen) {
-        WindowDialog(show = true, title = tr("删除句级模型"), summary = tr("删除后文件变声不可用，需要时可重新在线下载或导入。"), onDismissRequest = { delFileOpen = false }) {
+        WindowDialog(show = true, title = tr("删除句级模型"), summary = tr("删除后可重新下载或导入句级模型。"), onDismissRequest = { delFileOpen = false }) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(tr("取消"), onClick = { delFileOpen = false }, modifier = Modifier.weight(1f))
                 TextButton(tr("删除"), onClick = { vm.deleteFileModels(); delFileOpen = false }, modifier = Modifier.weight(1f),
@@ -456,24 +504,32 @@ internal fun FileModelsPage(vm: MainViewModel, st: UiState, openRepos: () -> Uni
 @Composable
 internal fun FileParamsPage(vm: MainViewModel, st: UiState) {
     val editable = !st.busy && !st.loadingEngine
-    val hasIndex = st.modelItems.any { it.name == ModelStore.INDEX && it.present }
+    val hasIndex = st.fileHasIndex
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 24.dp)) {
-        Spacer(Modifier.height(8.dp))
+        SmallTitle(tr("音质与音色"))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
             SwitchPreference(checked = st.useIndex, enabled = editable && hasIndex, onCheckedChange = vm::setUseIndex, title = tr("音色检索"),
-                summary = if (hasIndex) tr("更像目标音色，慢一点；需要检索文件") else tr("当前句级模型没有检索文件"))
+                summary = if (hasIndex) tr("更像目标音色，慢一点；需要检索文件") else tr("当前音色没有检索索引"))
             if (hasIndex && st.useIndex) {
                 LabeledSlider(tr("检索混合比例"), "%.2f".format(st.indexRate), null, st.indexRate, 0f..1f, enabled = editable, onChange = vm::setIndexRate)
-                if (st.indexRate > 0f) LabeledSlider(tr("无声段保护"), "%.2f".format(st.protect), tr("越小越贴近检索音色，太小静音段易出杂音，默认 0.33"),
+                if (st.indexRate > 0f) LabeledSlider(tr("无声段保护"), "%.2f".format(st.protect), tr("检索开着时，没有音高的字头、辅音和呼吸声少用检索特征，减少咬字发糊、气声被唱出音调。越小保护越强，0.5 为关闭；检索比例为 0 时不起作用。默认 0.33"),
                     st.protect, 0f..0.5f, enabled = editable, onChange = vm::setProtect)
             }
         }
         SmallTitle(tr("合成与性能"))
         Card(Modifier.fillMaxWidth().padding(Pad2)) {
-            LabeledSlider(tr("说话人 ID"), "${st.sid}", tr("单人模型保持 0"), st.sid.toFloat(), 0f..108f, 107, enabled = editable) { vm.setSid(it.roundToInt()) }
-            LabeledSlider(tr("拼接重叠"), tr("{0} 帧", st.overlap), tr("长音频分块拼接的平滑程度"), st.overlap.toFloat(), 0f..256f, 15, enabled = editable) { vm.setOverlap(it.roundToInt()) }
+            if (st.fileVoice == null) {
+                LabeledSlider(tr("说话人 ID"), "${st.sid}", tr("单人模型保持 0"), st.sid.toFloat(), 0f..108f, 107, enabled = editable) { vm.setSid(it.roundToInt()) }
+                LabeledSlider(tr("拼接重叠"), tr("{0} 帧", st.overlap), tr("长音频分块拼接的平滑程度"), st.overlap.toFloat(), 0f..256f, 15, enabled = editable) { vm.setOverlap(it.roundToInt()) }
+            }
             LabeledSlider(tr("推理线程"), if (st.threads == 0) tr("自动") else "${st.threads}", tr("本机 {0} 核，0 = 自动。修改后在下次转换生效", Runtime.getRuntime().availableProcessors()),
                 st.threads.toFloat(), 0f..8f, 7, enabled = editable) { vm.setThreads(it.roundToInt()) }
+        }
+        SmallTitle(tr("输出音色"))
+        Card(Modifier.fillMaxWidth().padding(Pad2)) {
+            PostFxPreferences(st.filePostFx, tr("应用于下次直接变声的试听和导出"), enabled = editable, update = vm::updateFilePostFx)
+        }
+        Card(Modifier.fillMaxWidth().padding(Pad2).padding(top = 12.dp)) {
             ArrowPreference(title = tr("恢复默认参数"), enabled = editable, onClick = { vm.resetFileParams() })
         }
     }

@@ -42,6 +42,7 @@ internal fun CurveEditor(
     unit: String,
     description: String,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onCommit: (List<Float>) -> Unit,
 ) {
     val points = remember(values) { mutableStateOf(values.toList()) }
@@ -59,7 +60,8 @@ internal fun CurveEditor(
     Canvas(
         modifier.fillMaxWidth().height(142.dp)
             .semantics { contentDescription = description }
-            .pointerInput(values) {
+            .pointerInput(values, enabled) {
+                if (!enabled) return@pointerInput
                 val left = leftInset.toPx()
                 val right = size.width - rightInset.toPx()
                 val top = topInset.toPx()
@@ -84,6 +86,7 @@ internal fun CurveEditor(
                         }
                     },
                     onDragEnd = { if (selected >= 0) commit(current); selected = -1 },
+                    onDragCancel = { points.value = values; selected = -1 },
                 )
             },
     ) {

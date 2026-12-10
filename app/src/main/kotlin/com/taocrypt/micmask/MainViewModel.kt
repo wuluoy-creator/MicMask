@@ -11,9 +11,11 @@ import micmask.core.PostFxSettings
 import micmask.core.RvcConfig
 import micmask.core.Wav
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -72,7 +74,12 @@ data class UiState(
 
 
     // 参数
-    val pitchShift: Float = 0f,
+    val fileVoice: String? = null,
+    val fileReady: Boolean = false,
+    val fileHasIndex: Boolean = false,
+    val filePitch: LivePitch = LivePitch(),
+    val fileGain: Float = 0f,
+    val filePostFx: PostFxSettings = PostFxSettings(),
     val indexRate: Float = 0.3f,
     val protect: Float = 0.33f,
     val sid: Int = 0,
@@ -223,8 +230,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
+    private data class FileModelVersion(val file: File, val length: Long = file.length(), val stamp: Long = file.lastModified())
+    private data class FileEngineSettings(
+        val voice: String?, val model: FileModelVersion, val index: FileModelVersion?, val threads: Int,
+    )
     private var engine: VcEngine? = null
-    private var fileEngineSettings: Pair<Boolean, Int>? = null
+    private var fileEngineSettings: FileEngineSettings? = null
+    private var fileJob: Job? = null
     internal val cover = CoverProject(ctx, viewModelScope,
         blocked = { rendering ->
             _state.value.let { it.busy || it.recording || it.loadingEngine || (rendering && it.importing) }
@@ -381,7 +393,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         val s = _state.value
         _state.value = s.copy(
-            pitchShift = readPitchPref(),
+            fileVoice = prefs.getString("file_voice", null),
+            filePitch = LivePitch(readPitchPref(), readPitchCurve("file_pitch_curve")).normalized(),
+            fileGain = prefs.getFloat("file_gain", 0f).coerceIn(GAIN_MIN, GAIN_MAX),
+            filePostFx = PostFxConfig.decode(prefs.getString("file_post_fx", null)),
             indexRate = prefs.getFloat("indexRate", 0.3f),
             protect = prefs.getFloat("protect", 0.33f),
             sid = prefs.getInt("sid", 0),
@@ -620,19 +635,57 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val st = ModelStore.status(ctx)
         L.i("models dir=${dir.absolutePath} ready=${st.ready} " +
             st.items.joinToString(", ") { "${it.name}=${if (it.present) "${it.sizeBytes / 1048576}MB" else "缺"}" })
-        _state.value = _state.value.copy(
+        _state.value = withFileModelAvailability(_state.value.copy(
             modelDir = dir.absolutePath,
             modelItems = st.items,
             modelsReady = st.ready,
             hubertSource = HubertStore.source(ctx),
             rmvpeCustom = RmvpeStore.usesCustom(ctx),
-        )
+        ))
     }
 
-    fun setPitch(v: Float) {
-        val x = (Math.round(v.coerceIn(-24f, 24f) * 10f) / 10f)
-        prefs.edit().putFloat("pitch", x).apply(); _state.value = _state.value.copy(pitchShift = x)
+    private fun withFileModelAvailability(st: UiState): UiState {
+        val voice = st.fileVoice
+        return if (voice == null) {
+            st.copy(fileReady = st.modelsReady, fileHasIndex = st.modelItems.any { it.name == ModelStore.INDEX && it.present })
+        } else {
+            st.copy(fileReady = ModelStore.voiceModel(ctx, voice) != null && !baseMissing(),
+                fileHasIndex = ModelStore.hasIndex(ctx, voice))
+        }
     }
+
+    fun selectFileVoice(voice: String?) {
+        val st = _state.value
+        if (st.busy || st.loadingEngine || st.importing || st.recording || cover.busy || voice == st.fileVoice) return
+        if (voice != null && voice !in st.liveVoices) return
+        prefs.edit().putString("file_voice", voice).apply()
+        _state.value = withFileModelAvailability(st.copy(fileVoice = voice, error = null))
+    }
+
+    fun setFilePitch(pitch: LivePitch) {
+        val next = pitch.normalized().let { it.copy(semitones = Math.round(it.semitones * 10f) / 10f) }
+        if (next == _state.value.filePitch) return
+        prefs.edit().putFloat("pitch", next.semitones)
+            .putString("file_pitch_curve", org.json.JSONArray(next.pitchCurve).toString()).apply()
+        _state.value = _state.value.copy(filePitch = next)
+    }
+
+    fun setFileGain(db: Float) {
+        val gain = db.coerceIn(GAIN_MIN, GAIN_MAX)
+        prefs.edit().putFloat("file_gain", gain).apply()
+        _state.value = _state.value.copy(fileGain = gain)
+    }
+
+    fun updateFilePostFx(change: (PostFxSettings) -> PostFxSettings) {
+        val settings = change(_state.value.filePostFx)
+        prefs.edit().putString("file_post_fx", PostFxConfig.encode(settings)).apply()
+        _state.value = _state.value.copy(filePostFx = settings)
+    }
+
+    private fun readPitchCurve(key: String): List<Float> = prefs.getString(key, null)?.let { raw -> runCatching {
+        val json = org.json.JSONArray(raw)
+        List(minOf(json.length(), LivePitch.CURVE_HZ.size)) { i -> json.optDouble(i, 0.0).toFloat() }
+    }.getOrNull() }.orEmpty()
     /** 文件变调 pref：旧版存 Int，新版存 Float；读到旧整数值时原样迁移为浮点 */
     private fun readPitchPref(): Float {
         val raw = prefs.all["pitch"]
@@ -648,10 +701,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setSid(v: Int) { prefs.edit().putInt("sid", v).apply(); _state.value = _state.value.copy(sid = v) }
     fun setOverlap(v: Int) { prefs.edit().putInt("overlap", v).apply(); _state.value = _state.value.copy(overlap = v) }
     fun setUseIndex(v: Boolean) { prefs.edit().putBoolean("useIndex", v).apply(); _state.value = _state.value.copy(useIndex = v) }
-    /** 文件变声参数恢复默认（变调/检索/保护/说话人/重叠/线程） */
     fun resetFileParams() {
-        prefs.edit().remove("pitch").remove("indexRate").remove("protect").remove("sid").remove("overlap").remove("useIndex").remove("threads").apply()
-        _state.value = _state.value.copy(pitchShift = 0f, indexRate = 0.3f, protect = 0.33f, sid = 0, overlap = 64, useIndex = true, threads = 0)
+        prefs.edit().remove("pitch").remove("file_pitch_curve").remove("file_gain").remove("file_post_fx")
+            .remove("indexRate").remove("protect").remove("sid").remove("overlap").remove("useIndex").remove("threads").apply()
+        _state.value = _state.value.copy(filePitch = LivePitch(), fileGain = 0f, filePostFx = PostFxSettings(),
+            indexRate = 0.3f, protect = 0.33f, sid = 0, overlap = 64, useIndex = true, threads = 0)
     }
     fun setThreads(v: Int) { prefs.edit().putInt("threads", v).apply(); _state.value = _state.value.copy(threads = v) }
 
@@ -1018,11 +1072,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             2 -> -12f
             else -> 0f
         }
-        val pitchCurve = prefs.getString("ai_pitch_curve", null)?.let { raw -> runCatching {
-            val json = org.json.JSONArray(raw)
-            List(minOf(json.length(), LivePitch.CURVE_HZ.size)) { i -> json.optDouble(i, 0.0).toFloat() }
-        }.getOrNull() }.orEmpty()
-        val pitch = LivePitch(prefs.getFloat("ai_semis", defaultSemitones), pitchCurve).normalized()
+        val pitch = LivePitch(prefs.getFloat("ai_semis", defaultSemitones), readPitchCurve("ai_pitch_curve")).normalized()
         _state.value = _state.value.copy(aiPitch = pitch, aiGain = gain,
             liveMonitor = prefs.getBoolean("monitor", false), aiTier = prefs.getInt("ai_tier", 0), aiGate = migrateGate(),
             aiFeatTh = prefs.getInt("ai_feat_th", 3), aiSynTh = prefs.getInt("ai_syn_th", 4))
@@ -2295,7 +2345,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteFileModels() {
         val s = _state.value
         if (s.busy || s.loadingEngine || s.dlId == "file") { _state.value = s.copy(toast = tr("正在转换或下载，完成后再删")); return }
-        val e = engine; engine = null
+        val e = engine
+        engine = null
+        fileEngineSettings = null
         _state.value = s.copy(engineLoaded = false, engineLog = "")
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { e?.close() }
@@ -2312,6 +2364,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteVoice(v: String) {
         if (com.taocrypt.micmask.inject.MicInjector.liveOn) { _state.value = _state.value.copy(toast = tr("先停止实时变声再删除")); return }
+        val st = _state.value
+        if (st.busy && st.fileVcStarted && st.fileVoice == v) {
+            toast(tr("正在转换，完成后再删"))
+            return
+        }
         val n = ModelStore.deleteVoice(ctx, v)
         L.i("UI 删除音色 $v（$n 个文件）")
         refreshModels()
@@ -2790,31 +2847,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         L.i("文件变声模型已卸载")
     }
 
-    private fun newFileEngine(): VcEngine {
+    private fun newFileEngine(voice: Pair<File, File?>? = null): VcEngine {
         val hubert = HubertStore.selected(ctx) ?: error(tr("HuBERT 模型不可用，请重新导入或检查存储空间"))
         val rmvpe = RmvpeStore.selected(ctx) ?: error(tr("RMVPE 模型不可用，请重新导入或检查存储空间"))
-        return VcEngine(ModelStore.candidateDirs(ctx), hubert, rmvpe)
+        return VcEngine(ModelStore.candidateDirs(ctx), hubert, rmvpe, voice)
     }
 
-    private fun prepareFileEngine(config: UiState) {
+    private fun prepareFileEngine(config: FileEngineSettings) {
         val previous = engine
         engine = null
         fileEngineSettings = null
         if (previous != null) runCatching { previous.close() }
         ModelStore.ensureExtractedFromAssets(ctx)
-        val next = newFileEngine()
+        val voice = config.voice?.let { config.model.file to config.index?.file }
+        val next = newFileEngine(voice)
         try {
-            next.load(withIndex = config.useIndex, threads = config.threads) { line ->
-                _state.value = _state.value.copy(engineLog = _state.value.engineLog + line + "\n")
+            next.load(withIndex = config.index != null, threads = config.threads) { line ->
+                _state.update { it.copy(engineLog = it.engineLog + line + "\n") }
             }
         } catch (failure: Throwable) {
             runCatching { next.close() }
             throw failure
         }
         engine = next
-        fileEngineSettings = config.useIndex to config.threads
-        _state.value = _state.value.copy(loadingEngine = false, engineLoaded = true,
-            engineLog = _state.value.engineLog + tr("模型加载完成\n"))
+        fileEngineSettings = config
+        _state.update { it.copy(loadingEngine = false, engineLoaded = true, engineLog = it.engineLog + tr("模型加载完成\n")) }
     }
 
     // ---------------------------------------------------------------- 输入通路
@@ -2956,6 +3013,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    fun fileSourceUri(): Uri? = pendingSrc
+
     fun convert() {
         if (cover.busy) { toast(tr("请先完成翻唱任务")); return }
         if (_state.value.fileMode != FileVoiceMode.DIRECT) {
@@ -2963,123 +3022,115 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val audio = pending16k
-        if (audio == null) {
+        if (audio == null || audio.isEmpty()) {
             _state.value = _state.value.copy(error = tr("先选一段音频"))
             return
         }
         val s = _state.value
         if (s.busy || s.importing || s.recording || s.loadingEngine) return
-        val needsLoad = !s.engineLoaded || fileEngineSettings != (s.useIndex to s.threads)
-        if (needsLoad && !s.modelsReady) {
-            _state.value = s.copy(error = tr("先导入或下载句级模型"))
+        val voice = s.fileVoice
+        val model = if (voice == null) ModelStore.locate(ctx, ModelStore.NET_G) else ModelStore.voiceModel(ctx, voice)
+        if (model == null) {
+            _state.value = s.copy(error = if (voice == null) tr("先导入或下载句级模型") else tr("请先导入或下载音色"))
             return
         }
+        val index = when {
+            !s.useIndex || s.indexRate == 0f -> null
+            voice == null -> ModelStore.locate(ctx, ModelStore.INDEX)
+            else -> ModelStore.voiceIndex(ctx, voice)
+        }
+        val settings = FileEngineSettings(voice, FileModelVersion(model), index?.let { FileModelVersion(it) }, s.threads)
+        val needsLoad = engine?.loaded != true || fileEngineSettings != settings
         fileCancel = false
         _state.value = s.copy(busy = true, stage = if (needsLoad) tr("加载中…") else tr("准备"), progress = 0f,
-            error = null, resultFile = null, fileVcStarted = true, loadingEngine = needsLoad, engineLoaded = !needsLoad,
+            error = null, fileVcStarted = true, loadingEngine = needsLoad, engineLoaded = !needsLoad,
             engineLog = if (needsLoad) "" else s.engineLog)
-        viewModelScope.launch(Dispatchers.Default) {
+        fileJob = viewModelScope.launch(Dispatchers.Default) {
+            val t0 = System.currentTimeMillis()
             try {
                 val cfg = RvcConfig(
-                    outSampleRate = 40000,
-                    pitchShift = s.pitchShift,
-                    indexRate = if (s.useIndex) s.indexRate else 0f,
+                    pitchShift = s.filePitch.semitones,
+                    speechPitchCurve = s.filePitch.pitchCurve,
+                    indexRate = s.indexRate,
                     protect = s.protect,
                     sid = s.sid,
                     overlapFrames = s.overlap,
-                    topK = 8,
                     seed = System.nanoTime(),
                 )
-                val t0 = System.currentTimeMillis()
-                FileVcService.start(ctx, s.srcName ?: "", { fileCancel = true; FileVcService.update(ctx, tr("正在取消…"), -1f) })
-                val out = try {
-                    if (needsLoad) prepareFileEngine(s)
-                    if (fileCancel) throw FileVcCancelled()
-                    convertSegmented(audio, cfg)
-                } finally { FileVcService.stop(ctx) }
+                val saved: AudioIo.SaveResult
+                val rate: Int
+                val samples: Int
+                FileVcService.start(ctx, s.srcName.orEmpty(), ::requestFileCancel)
+                try {
+                    if (needsLoad) prepareFileEngine(settings)
+                    checkFileCancellation()
+                    val active = checkNotNull(engine)
+                    rate = active.sampleRate
+                    val out = renderFileVoice(audio, rate) { segment, k, total ->
+                        checkFileCancellation()
+                        val label = if (total > 1) tr("第 {0}/{1} 段", k + 1, total) + " · " else ""
+                        active.convert(segment, cfg) { stage, pct ->
+                            updateFileProgress(label + tr(stage), 0.95f * (k + pct) / total)
+                        }
+                    }
+                    updateFileProgress(tr("后期处理"), 0.95f)
+                    applyFileVoiceEffects(out, rate, s.fileGain, s.filePostFx)
+                    updateFileProgress(tr("保存结果"), 0.98f)
+                    val stamp = SimpleDateFormat("MMdd_HHmmss_SSS", Locale.US).format(Date())
+                    val base = (s.srcName ?: "audio").substringBeforeLast('.') + "_micmask_$stamp"
+                    saved = AudioIo.saveWav(ctx, out, rate, base, normalize = false, check = ::checkFileCancellation)
+                    samples = out.size
+                } finally {
+                    FileVcService.stop(ctx)
+                }
                 val ms = System.currentTimeMillis() - t0
-                val stamp = SimpleDateFormat("MMdd_HHmmss", Locale.US).format(Date())
-                val base = (s.srcName ?: "audio").substringBeforeLast('.') + "_micmask_$stamp"
-                val saved = AudioIo.saveWav(ctx, out, 40000, base)
                 AudioIo.pruneOutputs(ctx, MAX_RESULTS).let { if (it > 0) L.i("结果历史超过 $MAX_RESULTS 条，删掉最旧的 $it 条（App 内副本）") }
                 val srcSec = audio.size / 16000f
                 BeaconHub.event("file_vc", mapOf("sec" to srcSec.toInt(), "ms" to ms))
-                L.i("完成：输出 ${out.size} 点 @40k，文件 ${saved.file.absolutePath}，耗时 ${ms}ms，RTF=${"%.3f".format(ms / 1000.0 / srcSec)}")
-                _state.value = _state.value.copy(
+                L.i("完成：输出 $samples 点 @${rate}Hz，文件 ${saved.file.absolutePath}，耗时 ${ms}ms，RTF=${"%.3f".format(ms / 1000.0 / srcSec)}")
+                _state.update { it.copy(
                     busy = false, stage = "", progress = 1f,
                     resultFile = saved.file,
                     resultDisplay = saved.displayPath,
-                    resultSeconds = out.size / 40000f,
+                    resultSeconds = samples / rate.toFloat(),
                     elapsedMs = ms,
                     toast = tr("转换完成（%.2f 秒音频用了 %.1f 秒，RTF=%.2f）").format(
                         srcSec, ms / 1000.0, ms / 1000.0 / srcSec
                     ),
-                )
+                ) }
             } catch (t: FileVcCancelled) {
                 L.i("文件变声已取消")
-                _state.value = _state.value.copy(busy = false, loadingEngine = false, stage = "", fileVcStarted = false, toast = tr("已取消转换"))
+                _state.update { it.copy(busy = false, loadingEngine = false, stage = "", fileVcStarted = false, toast = tr("已取消转换")) }
             } catch (t: Throwable) {
                 L.e("转换失败", t)
                 val error = if (_state.value.loadingEngine) tr("模型加载失败：{0}", t.message) else tr("转换失败：{0}", t.message)
-                _state.value = _state.value.copy(busy = false, loadingEngine = false, stage = "", fileVcStarted = false, error = error)
+                _state.update { it.copy(busy = false, loadingEngine = false, stage = "", fileVcStarted = false, error = error) }
             }
         }
     }
 
-    private class FileVcCancelled : RuntimeException("cancelled")
+    private class FileVcCancelled : java.util.concurrent.CancellationException("cancelled")
     @Volatile private var fileCancel = false
-    fun cancelFileVc() { if (_state.value.busy && _state.value.fileVcStarted) { fileCancel = true; _state.value = _state.value.copy(stage = tr("正在取消…")) } }
 
-    /**
-     * 长音频分段（借鉴 RVC WebUI / mobile-rvc）：约每 30 s 在前后 5 s 内找最安静的 10 ms 处下刀，
-     * 每段两边各带 0.5 s 上下文推理，输出再按比例裁掉上下文后拼接。内存只随单段增长，进度可分段显示、可中途取消。
-     */
-    private fun convertSegmented(audio: FloatArray, cfg: RvcConfig): FloatArray {
-        val sr = 16000
-        val cuts = quietCuts(audio, sr)
-        val bounds = listOf(0) + cuts + listOf(audio.size)
-        val n = bounds.size - 1
-        if (n > 1) L.i("文件变声分 $n 段，切点(s)=${cuts.joinToString { "%.1f".format(it / sr.toFloat()) }}")
-        val pad = sr / 2
-        val parts = ArrayList<FloatArray>(n)
-        for (k in 0 until n) {
-            if (fileCancel) throw FileVcCancelled()
-            val a = bounds[k]; val b = bounds[k + 1]
-            val a0 = maxOf(0, a - pad); val b1 = minOf(audio.size, b + pad)
-            val seg = audio.copyOfRange(a0, b1)
-            val label = if (n > 1) tr("第 {0}/{1} 段", k + 1, n) + " · " else ""
-            val out = engine!!.convert(seg, cfg) { stage, pct ->
-                if (fileCancel) throw FileVcCancelled()
-                val p = (k + pct) / n
-                _state.value = _state.value.copy(stage = label + stage, progress = p)
-                FileVcService.update(ctx, label + stage, p)
-            }
-            val ratio = out.size.toDouble() / seg.size
-            val s0 = ((a - a0) * ratio).toInt().coerceIn(0, out.size)
-            val e0 = (out.size - ((b1 - b) * ratio).toInt()).coerceIn(s0, out.size)
-            parts += out.copyOfRange(s0, e0)
-        }
-        if (parts.size == 1) return parts[0]
-        val total = FloatArray(parts.sumOf { it.size }); var o = 0
-        for (pt in parts) { System.arraycopy(pt, 0, total, o, pt.size); o += pt.size }
-        return total
+    fun cancelFileVc() {
+        if (_state.value.busy && _state.value.fileVcStarted) requestFileCancel()
     }
 
-    /** 在每个约 30 s 处的 ±5 s 内找 20 ms 窗口绝对值和最小的位置（10 ms 步进） */
-    private fun quietCuts(a: FloatArray, sr: Int, segSec: Int = 30, querySec: Int = 5): List<Int> {
-        val seg = segSec * sr; val q = querySec * sr
-        if (a.size <= seg + q) return emptyList()
-        val pre = DoubleArray(a.size + 1); for (i in a.indices) pre[i + 1] = pre[i] + kotlin.math.abs(a[i])
-        val half = sr / 100; val step = sr / 100
-        val cuts = ArrayList<Int>(); var last = 0; var pos = seg
-        while (pos < a.size - q) {
-            val lo = maxOf(pos - q, last + 5 * sr, half); val hi = minOf(pos + q, a.size - sr, a.size - half)
-            if (lo >= hi) break
-            var best = lo; var bv = Double.MAX_VALUE; var i = lo
-            while (i <= hi) { val v = pre[i + half] - pre[i - half]; if (v < bv) { bv = v; best = i }; i += step }
-            cuts += best; last = best; pos = best + seg
-        }
-        return cuts
+    private fun requestFileCancel() {
+        fileCancel = true
+        val stage = tr("正在取消…")
+        _state.update { it.copy(stage = stage) }
+        FileVcService.update(ctx, stage, -1f)
+    }
+
+    private fun checkFileCancellation() {
+        if (fileCancel) throw FileVcCancelled()
+    }
+
+    private fun updateFileProgress(stage: String, progress: Float) {
+        checkFileCancellation()
+        _state.update { it.copy(stage = stage, progress = progress) }
+        FileVcService.update(ctx, stage, progress)
     }
 
     // ---------------------------------------------------------------- 结果历史 / 导出
@@ -3213,7 +3264,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
                 val cfg = RvcConfig(
                     outSampleRate = 40000,
-                    pitchShift = _state.value.pitchShift,
+                    pitchShift = _state.value.filePitch.semitones,
                     indexRate = if (_state.value.useIndex) _state.value.indexRate else 0f,
                     protect = _state.value.protect,
                     sid = _state.value.sid,
@@ -3258,8 +3309,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         cover.close()
         super.onCleared()
         recorder.release()
-        engine?.close()
+        fileCancel = true
+        val runningFileJob = fileJob
+        if (runningFileJob != null && !runningFileJob.isCompleted) {
+            runningFileJob.invokeOnCompletion { closeFileEngine() }
+        } else closeFileEngine()
+    }
+
+    private fun closeFileEngine() {
+        val previous = engine
         engine = null
+        fileEngineSettings = null
+        runCatching { previous?.close() }
     }
 
     @Suppress("unused")
