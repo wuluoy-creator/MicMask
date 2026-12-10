@@ -39,17 +39,34 @@ object PthImport {
         @Suppress("UNCHECKED_CAST")
         val weight: Map<String, Tensor> get() = (dict["weight"] as? Map<String, Any?>)?.mapNotNull { (k, v) -> (v as? Tensor)?.let { k to it } }?.toMap()
             ?: throw IllegalArgumentException("没有 weight（不是 RVC 推理模型，可能是训练存档 G_xxx.pth）")
-        private val cache = HashMap<String, ByteArray>()
+        // 只保留最近使用的 storage，避免原始字节和整套 fp32 权重同时长期占用堆。
+        private var cachedStorage: Pair<String, ByteArray>? = null
 
         fun floats(t: Tensor): FloatArray {
-            val raw = cache.getOrPut(t.storage.key) {
+            val raw = cachedStorage?.takeIf { it.first == t.storage.key }?.second ?: run {
                 val e = zip.find("${prefix}data/${t.storage.key}") ?: throw IllegalArgumentException("缺少张量数据 ${t.storage.key}")
-                zip.read(e)
+                zip.read(e).also { cachedStorage = t.storage.key to it }
             }
             val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
             val es = when (t.storage.type) { "HalfStorage", "BFloat16Storage" -> 2; "FloatStorage" -> 4; "DoubleStorage" -> 8
                 else -> throw IllegalArgumentException("不支持的张量类型 ${t.storage.type}") }
             val n = t.numel; val out = FloatArray(n)
+            var expectedStride = 1L
+            val contiguous = t.shape.indices.reversed().all { d ->
+                val matches = t.shape[d] <= 1 || t.stride[d].toLong() == expectedStride
+                expectedStride *= t.shape[d]
+                matches
+            }
+            if (contiguous) {
+                bb.position((t.offset * es).toInt())
+                when (t.storage.type) {
+                    "FloatStorage" -> bb.asFloatBuffer().get(out)
+                    "HalfStorage" -> for (i in out.indices) out[i] = halfToFloat(bb.short)
+                    "BFloat16Storage" -> for (i in out.indices) out[i] = java.lang.Float.intBitsToFloat((bb.short.toInt() and 0xffff) shl 16)
+                    else -> for (i in out.indices) out[i] = bb.double.toFloat()
+                }
+                return out
+            }
             val idx = IntArray(t.shape.size)
             for (i in 0 until n) {
                 var off = t.offset
@@ -235,11 +252,16 @@ object PthImport {
     }
     const val FLOAT = 1; const val UINT8 = 2; const val INT8 = 3; const val INT32 = 6
 
-    /** 一个只含 graph.initializer[0] 的 ModelProto */
-    private fun initMsg(name: String, dt: Int, dims: LongArray, raw: ByteArray): ByteArray {
-        val t = Pb(); dims.forEach { t.int(1, it) }; t.int(2, dt.toLong()); t.bytes(8, name.toByteArray()); t.bytes(9, raw)
-        val g = Pb(); g.bytes(5, t.out())
-        val m = Pb(); m.bytes(7, g.out()); return m.out()
+    /** 直接写出 graph.initializer[0]，避免为嵌套 protobuf 反复复制整块权重。 */
+    private fun writeInit(out: OutputStream, name: String, dt: Int, dims: LongArray, raw: ByteArray) {
+        val t = Pb(); dims.forEach { t.int(1, it) }; t.int(2, dt.toLong()); t.bytes(8, name.toByteArray())
+        t.tag(9, 2); t.varint(raw.size.toLong())
+        val th = t.out()
+        val tensorSize = th.size.toLong() + raw.size
+        val g = Pb(); g.tag(5, 2); g.varint(tensorSize)
+        val gh = g.out()
+        val m = Pb(); m.tag(7, 2); m.varint(gh.size + tensorSize)
+        out.write(m.out()); out.write(gh); out.write(th); out.write(raw)
     }
     private fun outputMsg(name: String): ByteArray {
         val v = Pb(); v.bytes(1, name.toByteArray()); val g = Pb(); g.bytes(12, v.out()); val m = Pb(); m.bytes(7, g.out()); return m.out()
@@ -264,85 +286,129 @@ object PthImport {
         }
     }
 
-    /**
-     * 生成一个档位的 QDQ 模型。
-     * @param tplF32 / tplQdq 模板文件；@param tmp 临时 fp32 模型路径（校准用，完成后删除）
-     */
-    fun build(env: OrtEnvironment, plan: Plan, w: Map<String, FloatArray>, tplF32: File, tplQdq: File, cal: Cal, emb: Int,
-              tmp: File, out: File, threads: Int = 4, progress: (String, Float) -> Unit = { _, _ -> }) {
-        val dims = plan.recipe.associate { it.name to it.dims }
-        // 1) fp32 + 中间输出
-        progress("拼装 fp32", 0f)
-        tmp.outputStream().buffered(1 shl 20).use { o ->
-            o.write(tplF32.readBytes())
-            for ((n, a) in w) o.write(initMsg(n, FLOAT, dims.getValue(n), f32(a)))
-            for (a in plan.acts) o.write(outputMsg(a))
-        }
-        val mn = HashMap<String, Float>(); val mx = HashMap<String, Float>()
-        OrtSession.SessionOptions().use { so ->
-            so.setIntraOpNumThreads(threads)
-            env.createSession(tmp.absolutePath, so).use { s ->
-                val want = plan.acts.toSet()
-                for (i in cal.phone.indices) {
-                    progress("校准 ${i + 1}/${cal.phone.size}", 0.1f + 0.7f * i / cal.phone.size)
-                    val ins = mapOf(
-                        "phone" to OnnxTensor.createTensor(env, java.nio.FloatBuffer.wrap(cal.phone[i]), longArrayOf(1, 100, emb.toLong())),
-                        "pitch" to OnnxTensor.createTensor(env, java.nio.LongBuffer.wrap(cal.pitch[i]), longArrayOf(1, 100)),
-                        "pitchf" to OnnxTensor.createTensor(env, java.nio.FloatBuffer.wrap(cal.pitchf[i]), longArrayOf(1, 100)))
-                    try {
-                        s.run(ins, want).use { r ->
-                            for ((name, v) in r) {
-                                val fb = (v as OnnxTensor).floatBuffer
-                                var lo = Float.POSITIVE_INFINITY; var hi = Float.NEGATIVE_INFINITY
-                                while (fb.hasRemaining()) { val x = fb.get(); if (x < lo) lo = x; if (x > hi) hi = x }
-                                mn[name] = minOf(mn[name] ?: lo, lo); mx[name] = maxOf(mx[name] ?: hi, hi)
-                            }
-                        }
-                    } finally { ins.values.forEach { it.close() } }
+    private fun withCalInput(env: OrtEnvironment, cal: Cal, emb: Int, i: Int, run: (Map<String, OnnxTensor>) -> Unit) {
+        OnnxTensor.createTensor(env, java.nio.FloatBuffer.wrap(cal.phone[i]), longArrayOf(1, 100, emb.toLong())).use { phone ->
+            OnnxTensor.createTensor(env, java.nio.LongBuffer.wrap(cal.pitch[i]), longArrayOf(1, 100)).use { pitch ->
+                OnnxTensor.createTensor(env, java.nio.FloatBuffer.wrap(cal.pitchf[i]), longArrayOf(1, 100)).use { pitchf ->
+                    run(mapOf("phone" to phone, "pitch" to pitch, "pitchf" to pitchf))
                 }
             }
         }
-        tmp.delete()
+    }
+
+    /** 用一段真实校准特征试跑成品，同时执行和实时推理一致的 ORT 图优化。 */
+    private fun validate(env: OrtEnvironment, model: File, cal: Cal, emb: Int, outFrames: Int, threads: Int) {
+        OrtSession.SessionOptions().use { so ->
+            so.setIntraOpNumThreads(threads)
+            so.setInterOpNumThreads(1)
+            so.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            env.createSession(model.absolutePath, so).use { s ->
+                check(s.inputNames == setOf("phone", "pitch", "pitchf") && s.outputNames == setOf("audio")) { "流式模型输入或输出不符" }
+                withCalInput(env, cal, emb, 0) { ins ->
+                    s.run(ins).use { r ->
+                        val audio = r.get(0) as OnnxTensor
+                        val shape = (audio.info as ai.onnxruntime.TensorInfo).shape
+                        check(shape.contentEquals(longArrayOf(1, 1, outFrames * 480L))) { "流式模型输出长度不符：${shape.contentToString()}" }
+                        val samples = audio.floatBuffer
+                        while (samples.hasRemaining()) check(samples.get().isFinite()) { "流式模型输出含 NaN/Inf" }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 生成并校验一个档位的 QDQ 模型。
+     * @param tplF32 / tplQdq 模板文件；@param tmp 临时 fp32 模型路径（校准用，完成后删除）
+     */
+    fun build(env: OrtEnvironment, plan: Plan, w: Map<String, FloatArray>, tplF32: File, tplQdq: File, cal: Cal, emb: Int,
+              tmp: File, out: File, outFrames: Int, threads: Int = 4, progress: (String, Float) -> Unit = { _, _ -> }) {
+        require(cal.phone.isNotEmpty()) { "缺少校准数据" }
+        val dims = plan.recipe.associate { it.name to it.dims }
+        val mn = HashMap<String, Float>(); val mx = HashMap<String, Float>()
+        // 1) fp32 + 中间输出
+        progress("拼装 fp32", 0f)
+        try {
+            tmp.outputStream().buffered(1 shl 20).use { o ->
+                tplF32.inputStream().use { it.copyTo(o) }
+                for ((n, a) in w) writeInit(o, n, FLOAT, dims.getValue(n), f32(a))
+                for (a in plan.acts) o.write(outputMsg(a))
+            }
+            OrtSession.SessionOptions().use { so ->
+                so.setIntraOpNumThreads(threads)
+                so.setInterOpNumThreads(1)
+                env.createSession(tmp.absolutePath, so).use { s ->
+                    val want = plan.acts.toSet()
+                    for (i in cal.phone.indices) {
+                        progress("校准 ${i + 1}/${cal.phone.size}", 0.1f + 0.7f * i / cal.phone.size)
+                        withCalInput(env, cal, emb, i) { ins ->
+                            s.run(ins, want).use { r ->
+                                for ((name, v) in r) {
+                                    val fb = (v as OnnxTensor).floatBuffer
+                                    var lo = Float.POSITIVE_INFINITY; var hi = Float.NEGATIVE_INFINITY
+                                    while (fb.hasRemaining()) {
+                                        val x = fb.get()
+                                        check(x.isFinite()) { "校准张量 $name 含 NaN/Inf" }
+                                        if (x < lo) lo = x
+                                        if (x > hi) hi = x
+                                    }
+                                    check(lo.isFinite() && hi.isFinite()) { "校准张量 $name 为空" }
+                                    mn[name] = minOf(mn[name] ?: lo, lo); mx[name] = maxOf(mx[name] ?: hi, hi)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally { tmp.delete() }
         // 2) QDQ：激活 uint8 非对称（MinMax），权重 int8 按通道对称，偏置 int32 = 激活 scale × 权重 scale
         progress("量化", 0.85f)
         val aScale = HashMap<String, Float>(); val wScale = HashMap<String, FloatArray>()
-        out.outputStream().buffered(1 shl 20).use { o ->
-            o.write(tplQdq.readBytes())
-            for (a in plan.acts) {
-                val lo = minOf(mn[a] ?: 0f, 0f); val hi = maxOf(mx[a] ?: 0f, 0f)
-                val sc = if (hi > lo) (hi - lo) / 255f else 1f
-                val zp = Math.round(-lo / sc).coerceIn(0, 255)
-                aScale[a] = sc
-                o.write(initMsg(a + "_scale", FLOAT, LongArray(0), f32(floatArrayOf(sc))))
-                o.write(initMsg(a + "_zero_point", UINT8, LongArray(0), byteArrayOf(zp.toByte())))
+        val candidate = File.createTempFile("pth-qdq-", ".onnx", out.absoluteFile.parentFile)
+        try {
+            candidate.outputStream().buffered(1 shl 20).use { o ->
+                tplQdq.inputStream().use { it.copyTo(o) }
+                for (a in plan.acts) {
+                    val lo = minOf(mn.getValue(a), 0f); val hi = maxOf(mx.getValue(a), 0f)
+                    val sc = if (hi > lo) ((hi.toDouble() - lo) / 255.0).toFloat() else 1f
+                    check(sc.isFinite() && sc > 0f) { "无效的激活量化比例 $a" }
+                    val zp = Math.round(-lo / sc).coerceIn(0, 255)
+                    aScale[a] = sc
+                    writeInit(o, a + "_scale", FLOAT, LongArray(0), f32(floatArrayOf(sc)))
+                    writeInit(o, a + "_zero_point", UINT8, LongArray(0), byteArrayOf(zp.toByte()))
+                }
+                for (n in plan.f32) writeInit(o, n, FLOAT, dims.getValue(n), f32(w.getValue(n)))
+                for ((n, axis) in plan.w) {
+                    val a = w.getValue(n); val d = dims.getValue(n).map { it.toInt() }
+                    val ch = d[axis]; val inner = d.drop(axis + 1).fold(1) { x, y -> x * y }; val outer = d.take(axis).fold(1) { x, y -> x * y }
+                    val amax = FloatArray(ch)
+                    for (oi in 0 until outer) for (c in 0 until ch) for (ii in 0 until inner) { val x = Math.abs(a[(oi * ch + c) * inner + ii]); if (x > amax[c]) amax[c] = x }
+                    val sc = FloatArray(ch) { if (amax[it] > 0f) amax[it] / 127f else 1f }
+                    check(sc.all { it.isFinite() && it > 0f }) { "无效的权重量化比例 $n" }
+                    val q = ByteArray(a.size)
+                    for (oi in 0 until outer) for (c in 0 until ch) for (ii in 0 until inner) { val k = (oi * ch + c) * inner + ii
+                        q[k] = Math.rint((a[k] / sc[c]).toDouble()).coerceIn(-127.0, 127.0).toInt().toByte() }
+                    wScale[n] = sc
+                    writeInit(o, n + "_quantized", INT8, dims.getValue(n), q)
+                    writeInit(o, n + "_scale", FLOAT, longArrayOf(ch.toLong()), f32(sc))
+                    writeInit(o, n + "_zero_point", INT8, longArrayOf(ch.toLong()), ByteArray(ch))
+                }
+                for ((n, act, wn) in plan.bias) {
+                    val b = w.getValue(n); val ws = wScale.getValue(wn); val asc = aScale.getValue(act)
+                    val bs = FloatArray(b.size) { asc * ws[it] }
+                    check(bs.all { it.isFinite() && it > 0f }) { "无效的偏置量化比例 $n" }
+                    val q = IntArray(b.size) { Math.rint((b[it] / bs[it]).toDouble()).coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble()).toInt() }
+                    val dl = longArrayOf(b.size.toLong())
+                    writeInit(o, n + "_quantized", INT32, dl, i32(q))
+                    writeInit(o, n + "_quantized_scale", FLOAT, dl, f32(bs))
+                    writeInit(o, n + "_quantized_zero_point", INT32, dl, i32(IntArray(b.size)))
+                }
             }
-            for (n in plan.f32) o.write(initMsg(n, FLOAT, dims.getValue(n), f32(w.getValue(n))))
-            for ((n, axis) in plan.w) {
-                val a = w.getValue(n); val d = dims.getValue(n).map { it.toInt() }
-                val ch = d[axis]; val inner = d.drop(axis + 1).fold(1) { x, y -> x * y }; val outer = d.take(axis).fold(1) { x, y -> x * y }
-                val amax = FloatArray(ch)
-                for (oi in 0 until outer) for (c in 0 until ch) for (ii in 0 until inner) { val x = Math.abs(a[(oi * ch + c) * inner + ii]); if (x > amax[c]) amax[c] = x }
-                val sc = FloatArray(ch) { if (amax[it] > 0f) 2f * amax[it] / 254f else 1f }
-                val q = ByteArray(a.size)
-                for (oi in 0 until outer) for (c in 0 until ch) for (ii in 0 until inner) { val k = (oi * ch + c) * inner + ii
-                    q[k] = Math.rint((a[k] / sc[c]).toDouble()).coerceIn(-127.0, 127.0).toInt().toByte() }
-                wScale[n] = sc
-                o.write(initMsg(n + "_quantized", INT8, dims.getValue(n), q))
-                o.write(initMsg(n + "_scale", FLOAT, longArrayOf(ch.toLong()), f32(sc)))
-                o.write(initMsg(n + "_zero_point", INT8, longArrayOf(ch.toLong()), ByteArray(ch)))
-            }
-            for ((n, act, wn) in plan.bias) {
-                val b = w.getValue(n); val ws = wScale.getValue(wn); val asc = aScale.getValue(act)
-                val bs = FloatArray(b.size) { (asc * ws[it]).let { s -> if (s == 0f) 1e-8f else s } }
-                val q = IntArray(b.size) { Math.rint((b[it] / bs[it]).toDouble()).coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble()).toInt() }
-                val dl = longArrayOf(b.size.toLong())
-                o.write(initMsg(n + "_quantized", INT32, dl, i32(q)))
-                o.write(initMsg(n + "_quantized_scale", FLOAT, dl, f32(bs)))
-                o.write(initMsg(n + "_quantized_zero_point", INT32, dl, i32(IntArray(b.size))))
-            }
-        }
+            progress("校验模型", 0.95f)
+            validate(env, candidate, cal, emb, outFrames, threads)
+            java.nio.file.Files.move(candidate.toPath(), out.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } finally { candidate.delete() }
         progress("完成", 1f)
     }
-
-    @Suppress("unused") private fun writeAll(o: OutputStream, vararg b: ByteArray) = b.forEach { o.write(it) }
 }

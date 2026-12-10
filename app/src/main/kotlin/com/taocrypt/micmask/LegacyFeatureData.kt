@@ -16,7 +16,7 @@ internal object LegacyFeatureData {
 
     private val oldKeys = setOf(
         OLD_TARGETS, "fx", "live_mode", "voice_tab", "pitch_gain", "pitch_semis", "grid_layout",
-        "packsOff", "qqAutoSend", "qqHeadsetMode", "qqInjectMode", "routeMigrated",
+        "packsOff", "qqAutoSend", "qqHeadsetMode", "qqInjectMode", "routeMigrated", "ai_index_cap",
     )
     private val oldPrefixes = listOf("fx_", "ai_postfx", "user_presets_", "link_", "ts_", "sfx_", "tts", "float_")
 

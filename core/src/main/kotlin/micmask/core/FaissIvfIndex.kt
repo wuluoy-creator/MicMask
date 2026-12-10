@@ -3,6 +3,7 @@ package micmask.core
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 import kotlin.math.max
@@ -28,36 +29,35 @@ class FaissIvfIndex private constructor(
     private val starts: IntArray,
     private val centroids: FloatArray,
     private val ids: IntArray,
-    private val vectors: FloatArray,
+    private val vectors: FloatArray?,
+    private val vectorMaps: List<FloatBuffer>,
+    private val rowsPerMap: Int,
 ) {
-
-    /** 预计算每个向量的 ||v||²，把距离改成一次点积 */
-    private val vecNormSq: FloatArray = FloatArray(ntotal) { i ->
-        var s = 0f
-        val off = i * d
-        for (k in 0 until d) { val v = vectors[off + k]; s += v * v }
-        s
-    }
-    private val centNormSq: FloatArray = FloatArray(nlist) { i ->
-        var s = 0f
-        val off = i * d
-        for (k in 0 until d) { val v = centroids[off + k]; s += v * v }
-        s
-    }
 
     class Result(val distances: FloatArray, val indices: IntArray)
 
-    private class SearchBuffers(k: Int, probes: Int) {
+    private class SearchBuffers(k: Int, probes: Int, val views: List<FloatBuffer>, d: Int) {
         val lists = IntArray(probes)
         val listDistances = FloatArray(probes)
         val indices = IntArray(k)
         val distances = FloatArray(k)
+        val row = FloatArray(if (views.isEmpty()) 0 else d)
     }
 
     private fun buffers(k: Int, probes: Int): SearchBuffers {
         require(k > 0 && probes > 0)
-        return SearchBuffers(k, minOf(probes, nlist))
+        return SearchBuffers(k, minOf(probes, nlist), vectorMaps.map { it.duplicate() }, d)
     }
+
+    private fun vector(id: Int, scratch: SearchBuffers): FloatArray {
+        if (vectors != null) return vectors
+        val view = scratch.views[id / rowsPerMap]
+        view.position((id % rowsPerMap) * d)
+        view.get(scratch.row)
+        return scratch.row
+    }
+
+    private fun vectorOffset(id: Int): Int = if (vectors == null) 0 else id * d
 
     fun search(query: FloatArray, k: Int = 8, probes: Int = 1): Result {
         require(query.size == d)
@@ -67,15 +67,11 @@ class FaissIvfIndex private constructor(
     }
 
     private fun searchInto(query: FloatArray, offset: Int, scratch: SearchBuffers) {
-        var qs = 0f
-        for (j in 0 until d) { val v = query[offset + j]; qs += v * v }
         scratch.listDistances.fill(Float.MAX_VALUE)
         scratch.lists.fill(-1)
         for (li in 0 until nlist) {
-            val cOff = li * d
-            var dot = 0f
-            for (j in 0 until d) dot += query[offset + j] * centroids[cOff + j]
-            insert(scratch.listDistances, scratch.lists, qs - 2f * dot + centNormSq[li], li)
+            val distance = squaredL2(query, offset, centroids, li * d, d, scratch.listDistances.last())
+            insert(scratch.listDistances, scratch.lists, distance, li)
         }
 
         scratch.distances.fill(Float.MAX_VALUE)
@@ -83,11 +79,10 @@ class FaissIvfIndex private constructor(
         for (li in scratch.lists) {
             if (li < 0) break
             for (slot in starts[li] until starts[li + 1]) {
-                val vid = ids[slot]
-                val vOff = vid * d
-                var dot = 0f
-                for (j in 0 until d) dot += query[offset + j] * vectors[vOff + j]
-                insert(scratch.distances, scratch.indices, qs - 2f * dot + vecNormSq[vid], vid)
+                val id = ids[slot]
+                val row = vector(id, scratch)
+                val distance = squaredL2(query, offset, row, vectorOffset(id), d, scratch.distances.last())
+                insert(scratch.distances, scratch.indices, distance, id)
             }
         }
     }
@@ -130,32 +125,36 @@ class FaissIvfIndex private constructor(
     private fun mixFrame(src: FloatArray, from: Int, dst: FloatArray, to: Int, indexRate: Float,
                          scratch: SearchBuffers, weights: FloatArray) {
         searchInto(src, from, scratch)
-        var count = 0
-        var weightSum = 0.0
-        while (count < weights.size && scratch.indices[count] >= 0) {
-            val inv = 1.0 / max(scratch.distances[count], 1e-12f).toDouble()
-            weights[count] = (inv * inv).toFloat()
-            weightSum += weights[count++]
-        }
-        if (count == 0) {
+        if (scratch.indices[0] < 0) {
             src.copyInto(dst, to, from, from + d)
             return
         }
+        val closest = max(scratch.distances[0], 1e-12f).toDouble()
+        var count = 0
+        var weightSum = 0.0
+        while (count < weights.size && scratch.indices[count] >= 0) {
+            // Scaling every weight by the same factor keeps the average and avoids underflow.
+            val ratio = closest / max(scratch.distances[count], 1e-12f).toDouble()
+            val weight = (ratio * ratio).toFloat()
+            weights[count++] = weight
+            weightSum += weight
+        }
         for (i in 0 until count) {
             val weight = (weights[i] / weightSum).toFloat()
-            val vOff = scratch.indices[i] * d
-            for (j in 0 until d) dst[to + j] += vectors[vOff + j] * weight
+            val id = scratch.indices[i]
+            val row = vector(id, scratch)
+            val vOff = vectorOffset(id)
+            for (j in 0 until d) dst[to + j] += row[vOff + j] * weight
         }
         for (j in 0 until d) dst[to + j] = dst[to + j] * indexRate + (1f - indexRate) * src[from + j]
     }
 
     companion object {
         private val MAGIC = "ATRIIDX1".toByteArray(Charsets.US_ASCII)
+        private const val HEAP_VECTOR_BYTES = 32L * 1024 * 1024
+        private const val MAP_BYTES = 1024 * 1024 * 1024
 
-        /**
-         * 分块读（alpha.27 起；PR #3 同样改为分块并加了长度/倒排表/编号校验）：不再把整个文件读进一个 ByteBuffer 再拷一遍
-         * （峰值约 2× 文件大小，且文件 > 2 GB 时 size.toInt() 溢出）。[expectedDim] 非空时校验维度与模型一致。
-         */
+        /** 分块读取元数据，大索引的向量按块做只读文件映射。[expectedDim] 非空时校验维度与模型一致。 */
         @JvmOverloads
         fun load(file: File, expectedDim: Int? = null): FaissIvfIndex {
             FileChannel.open(file.toPath(), StandardOpenOption.READ).use { ch ->
@@ -179,7 +178,7 @@ class FaissIvfIndex private constructor(
                 val words = (nlist.toLong() + ntotal) * (d + 1L) + 1L
                 val bytes = ch.size() - 20
                 require(bytes % 4 == 0L && bytes / 4 == words && nlist < Int.MAX_VALUE &&
-                    nlist.toLong() * d <= Int.MAX_VALUE && ntotal.toLong() * d <= Int.MAX_VALUE) { "索引文件长度不符" }
+                    nlist.toLong() * d <= (Int.MAX_VALUE - 8L) && d <= Int.MAX_VALUE / 4) { "索引文件长度不符" }
 
                 // Keep one small transfer buffer even for indices with tens of megabytes of vectors.
                 val buf = ByteBuffer.allocate(minOf(64 * 1024L, bytes).toInt()).order(ByteOrder.LITTLE_ENDIAN)
@@ -200,10 +199,34 @@ class FaissIvfIndex private constructor(
                 val centroids = floats(nlist * d)
                 val ids = ints(ntotal)
                 require(ids.all { it in 0 until ntotal }) { "索引向量编号无效" }
-                val vectors = floats(ntotal * d)
-
-                return FaissIvfIndex(nlist, d, ntotal, starts, centroids, ids, vectors)
+                val rowBytes = d * 4L
+                val rowsPerMap = maxOf(1L, MAP_BYTES / rowBytes).toInt()
+                val vectors = if (ntotal * rowBytes <= HEAP_VECTOR_BYTES) floats(ntotal * d) else null
+                val vectorStart = ch.position()
+                val maps = if (vectors != null) emptyList() else List((ntotal - 1) / rowsPerMap + 1) { block ->
+                    val firstRow = block * rowsPerMap
+                    val count = minOf(rowsPerMap, ntotal - firstRow)
+                    ch.map(FileChannel.MapMode.READ_ONLY, vectorStart + firstRow * rowBytes, count * rowBytes)
+                        .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                }
+                return FaissIvfIndex(nlist, d, ntotal, starts, centroids, ids, vectors, maps, rowsPerMap)
             }
         }
     }
+}
+
+/** Returns the L2² distance, or a partial sum >= [limit] when the candidate cannot win. */
+internal fun squaredL2(a: FloatArray, aOffset: Int, b: FloatArray, bOffset: Int, dim: Int, limit: Float): Float {
+    var sum = 0f
+    var i = 0
+    while (i < dim) {
+        val end = minOf(i + 32, dim)
+        while (i < end) {
+            val delta = a[aOffset + i] - b[bOffset + i]
+            sum += delta * delta
+            i++
+        }
+        if (sum >= limit) break
+    }
+    return sum
 }

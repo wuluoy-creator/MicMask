@@ -889,20 +889,6 @@ private fun SoundQualitySettings(vm: MainViewModel, st: UiState) {
         }
     }
     SettingsGroup(tr("输出音色"), modifier = Modifier) { PostFxPreferences(vm) }
-    SettingsGroup(tr("模型导入"), modifier = Modifier) {
-        Column(Modifier.padding(bottom = 12.dp)) {
-            // 导入 .index 时保留多少条检索向量：1 万（默认，与旧版一致）/ 3 万 / 全部（按本机内存自动限制）
-            var icap by remember(vm.aiResetGen.intValue) { mutableIntStateOf(vm.indexCap()) }
-            val limits = listOf(10000, 30000, Int.MAX_VALUE)
-            WindowDropdownPreference(items = listOf(tr("1 万"), tr("3 万"), tr("全部")),
-                selectedIndex = limits.indexOf(icap).coerceAtLeast(0), title = tr("检索条数上限（导入时）"),
-                onSelectedIndexChange = { icap = limits[it]; vm.setIndexCap(icap) })
-            val capMax = remember { vm.indexCapMaxV2() }
-            Text(tr("越多越像原音色，占内存越多（v2 约每 1 万条 30 MB）；改后需重新导入 .index 才生效。默认 1 万") +
-                (if (icap == Int.MAX_VALUE) tr("；「全部」按本机内存自动限制，本机最多约 {0} 条（v2）", capMax / 1000 * 1000) else ""),
-                fontSize = 12.sp, color = Summary, modifier = Modifier.padding(horizontal = 16.dp))
-        }
-    }
 }
 
 @Composable

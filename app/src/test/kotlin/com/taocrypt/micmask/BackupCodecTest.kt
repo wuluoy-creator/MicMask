@@ -25,10 +25,10 @@ class BackupCodecTest {
     @Test
     fun keyFilter() {
         // 用户设置进包
-        for (k in listOf("voice", "repos", "repoUrl", "alias_atri48", "voiceOrder", "lang", "mode", "fold_vp", "live_targets", "ai_gain", "pitch", "upd_mirrors", "lf_right", "ai_index_cap", "zyg_targets"))
+        for (k in listOf("voice", "repos", "repoUrl", "alias_atri48", "voiceOrder", "lang", "mode", "fold_vp", "live_targets", "ai_gain", "pitch", "upd_mirrors", "lf_right", "ai_index", "zyg_targets"))
             check(BackupCodec.keepPrefKey("micmask", k)) { "应备份 $k" }
         // 运行态 / 设备标识 / 缓存 / 迁移标记不进包
-        for (k in listOf("_migrated", "routeMigrated", "cal_epoch", "consent_v", "gh_stars", "sponsors_json", "upd_mirror_cache", "self_ok", "link_dev_id", "bench_atri48", "slot_dismiss_home", "slot_seen", "shell_noroute", "shizuku_compat", "lf_x", "float_y", "ts_ok", "sfx_builtin_ver", "user_presets_1", "fx", "pitch_semis", "ttsSpeed", "link_code", "ai_postfx", "qqInjectTarget"))
+        for (k in listOf("_migrated", "routeMigrated", "cal_epoch", "consent_v", "gh_stars", "sponsors_json", "upd_mirror_cache", "self_ok", "link_dev_id", "bench_atri48", "slot_dismiss_home", "slot_seen", "shell_noroute", "shizuku_compat", "lf_x", "float_y", "ts_ok", "sfx_builtin_ver", "user_presets_1", "fx", "pitch_semis", "ttsSpeed", "link_code", "ai_postfx", "qqInjectTarget", "ai_index_cap"))
             check(!BackupCodec.keepPrefKey("micmask", k)) { "不应备份 $k" }
         // 不认识的 prefs 文件（如 beacon，里面有安装 ID）整个不备份
         check(!BackupCodec.keepPrefKey("beacon", "iid"))
@@ -147,7 +147,7 @@ class BackupCodecTest {
             val manifest = """{"format":"micmask-backup","formatVersion":1,"roots":{"sounds":{"files":1},"tts_library":{"files":1},"voiceprint":{"files":1}}}"""
             val prefs = BackupCodec.prefsJson(mapOf(
                 "qqInjectTarget" to "com.example.chat", "ai_gain" to 4f, "pitch" to 7f,
-                "link_saved" to "pairing", "user_presets_1" to "[]", "ttsSpeed" to 1f,
+                "link_saved" to "pairing", "user_presets_1" to "[]", "ttsSpeed" to 1f, "ai_index_cap" to 10000,
             ))
             val data = zip("manifest.json" to manifest.toByteArray(), "prefs/micmask.json" to prefs.toByteArray(),
                 "files/sounds/local/test.pcm" to byteArrayOf(1), "files/tts_library/test.wav" to byteArrayOf(2),

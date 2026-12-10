@@ -10,7 +10,7 @@
 依赖：torch、onnx、onnxruntime、numpy；RVC WebUI 源码（https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI）
 校准数据：同目录 calib.npz（54 段真实人声的 hubert 特征与音高）。
 """
-import sys, os, json, argparse
+import sys, os, json, argparse, tempfile
 ap = argparse.ArgumentParser()
 ap.add_argument('pth'); ap.add_argument('vid'); ap.add_argument('name')
 ap.add_argument('--rvc', default='rvc'); ap.add_argument('--out', default='.')
@@ -51,35 +51,71 @@ class W(torch.nn.Module):
             n=o.shape[-1]; u=s.rs(o.view(1,1,-1)); off=(UP*24-1)//2
             o=u[...,off:off+n*UP:DN]
         return o.view(1,1,-1)[..., :s.L*480]
+import onnx
+import onnxruntime as ort
 from onnxruntime.quantization import quantize_static, CalibrationDataReader, QuantFormat, QuantType
 from onnxruntime.quantization.shape_inference import quant_pre_process
-_z=np.load(os.path.join(HERE,'calib.npz'))
-_ph=_z['phone9'] if EMB==256 else _z['phone']
-data=[dict(phone=_ph[i:i+1].astype(np.float32),pitch=_z['pitch'][i:i+1],pitchf=_z['pitchf'][i:i+1]) for i in range(len(_z['pitch']))]
-od=os.path.join(A.out,'models',A.vid); os.makedirs(od,exist_ok=True); pre=os.path.join(od,'_tmp')
+from pthkit.optimize import compact_graph
+
+with np.load(os.path.join(HERE, 'calib.npz')) as z:
+    ph = (z['phone9'] if EMB == 256 else z['phone']).astype(np.float32)
+    pc = z['pitch'].astype(np.int64)
+    pf = z['pitchf'].astype(np.float32)
+data = [dict(phone=ph[i:i+1], pitch=pc[i:i+1], pitchf=pf[i:i+1]) for i in range(len(pc))]
+if not data:
+    raise ValueError('缺少校准数据')
+
 class R(CalibrationDataReader):
     def __init__(s): s.it=iter(data)
     def get_next(s): return next(s.it,None)
-for L in LS:
-    w=W(net,L).eval(); f=f'{pre}_L{L}_fp32.onnx'
-    phone=torch.randn(1,T,EMB); pitch=torch.randint(1,255,(1,T)); pitchf=torch.rand(1,T)*300+100
-    with torch.no_grad():
-        print('L',L,'out',w(phone,pitch,pitchf).shape)
-        torch.onnx.export(w,(phone,pitch,pitchf),f,input_names=['phone','pitch','pitchf'],output_names=['audio'],opset_version=17,dynamo=False)
-    quant_pre_process(f,f+'.pre',skip_symbolic_shape=True)
-    quantize_static(f+'.pre',f'{pre}_L{L}_qdq.onnx',R(),quant_format=QuantFormat.QDQ,op_types_to_quantize=['Conv'],
-      per_channel=True,activation_type=QuantType.QUInt8,weight_type=QuantType.QInt8,extra_options={'ActivationSymmetric':False})
-    import onnx
-    q=onnx.load(f'{pre}_L{L}_qdq.onnx')
-    meta=dict(format='micmask-stream', fmt=1, version=ver, embChannels=EMB, hubertOutput='feat' if EMB==768 else 'feat9',
-              srModel=SR, srOut=48000, f0=1, frames=T, outFrames=L, blockSec=L/100, tier='std' if L==35 else 'b50')
-    del q.metadata_props[:]
-    q.metadata_props.append(onnx.StringStringEntryProto(key='micmask', value=json.dumps(meta)))
-    onnx.save(q, os.path.join(od, A.name + ('_stream_qdq.onnx' if L == 35 else '_stream_b50_qdq.onnx')))
-    os.remove(f'{pre}_L{L}_qdq.onnx')
-    for x in (f, f + '.pre'):
-        if os.path.exists(x): os.remove(x)
-    print('done', L)
-json.dump({"name": A.name, "author": A.author, "desc": f"RVC {ver} {SR//1000}k→48k 流式", "license": A.license, "gender": A.gender},
-          open(os.path.join(od, 'info.json'), 'w', encoding='utf-8'), ensure_ascii=False)
+
+od = os.path.join(A.out, 'models', A.vid)
+os.makedirs(od, exist_ok=True)
+# 两档全部完成导出、量化、图优化和试跑后再替换已有模型。
+with tempfile.TemporaryDirectory(prefix='.convert-', dir=od) as work:
+    outputs = []
+    for L in LS:
+        w = W(net, L).eval()
+        f = os.path.join(work, f'L{L}_fp32.onnx')
+        q = os.path.join(work, f'L{L}_qdq.onnx')
+        phone = torch.randn(1, T, EMB); pitch = torch.randint(1, 255, (1, T)); pitchf = torch.rand(1, T)*300+100
+        with torch.no_grad():
+            print('L', L, 'out', w(phone, pitch, pitchf).shape)
+            torch.onnx.export(w, (phone, pitch, pitchf), f, input_names=['phone', 'pitch', 'pitchf'],
+                              output_names=['audio'], opset_version=17, dynamo=False)
+        quant_pre_process(f, f+'.pre', skip_symbolic_shape=True)
+        quantize_static(f+'.pre', q, R(), quant_format=QuantFormat.QDQ, op_types_to_quantize=['Conv'],
+                        per_channel=True, activation_type=QuantType.QUInt8, weight_type=QuantType.QInt8,
+                        extra_options={'ActivationSymmetric': False})
+        model = onnx.load(q)
+        removed = compact_graph(model)
+        meta = dict(format='micmask-stream', fmt=1, version=ver, embChannels=EMB, hubertOutput='feat' if EMB==768 else 'feat9',
+                    srModel=SR, srOut=48000, f0=1, frames=T, outFrames=L, blockSec=L/100, tier='std' if L==35 else 'b50')
+        del model.metadata_props[:]
+        model.metadata_props.append(onnx.StringStringEntryProto(key='micmask', value=json.dumps(meta)))
+        onnx.checker.check_model(model)
+        name = A.name + ('_stream_qdq.onnx' if L == 35 else '_stream_b50_qdq.onnx')
+        staged = os.path.join(work, name)
+        onnx.save(model, staged)
+        del model
+        print('L', L, 'removed graph nodes:', removed)
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 1))
+        opts.inter_op_num_threads = 1
+        session = ort.InferenceSession(staged, opts, providers=['CPUExecutionProvider'])
+        if {x.name for x in session.get_inputs()} != {'phone', 'pitch', 'pitchf'} or [x.name for x in session.get_outputs()] != ['audio']:
+            raise ValueError(f'L{L} 流式模型输入或输出不符')
+        audio = session.run(['audio'], data[0])[0]
+        if audio.shape != (1, 1, L*480) or not np.isfinite(audio).all():
+            raise ValueError(f'L{L} 流式模型输出无效：{audio.shape}')
+        del session
+        outputs.append(name)
+        os.remove(f); os.remove(f+'.pre'); os.remove(q)
+        print('done', L)
+    with open(os.path.join(work, 'info.json'), 'w', encoding='utf-8') as info:
+        json.dump({"name": A.name, "author": A.author, "desc": f"RVC {ver} {SR//1000}k→48k 流式", "license": A.license, "gender": A.gender},
+                  info, ensure_ascii=False)
+    for name in outputs + ['info.json']:
+        os.replace(os.path.join(work, name), os.path.join(od, name))
 print('输出目录', od)

@@ -2,10 +2,12 @@
   <k>_f32.onnx   fp32 图（无权重，校准用）
   <k>_qdq.onnx   QDQ 图（无权重与量化参数）
   <k>.json       配方：recipe（fp32 权重怎么从 pth 算）+ plan（QDQ 每个初始化器怎么算）"""
-import sys, json, os
+import sys, json, os, onnx
+from sim import split_template
+from optimize import compact_graph
+from mk_tpl2 import quant_template
+
 OUT = sys.argv[1]
-exec(open('/workspace/work/pthtpl/mk_tpl2.py').read().replace("if __name__ == '__main__':", "if False:"))
-exec(open('/workspace/work/pthtpl/sim.py').read())
 os.makedirs(OUT, exist_ok=True)
 combos = [(v, s) for v in ('v2', 'v1') for s in (48000, 40000, 32000)]
 only = sys.argv[2:]  # 可选：只生成某些
@@ -21,7 +23,9 @@ for ver, sr in combos:
         t, plan = split_template(qm, recipe)
         meta = dict(format='micmask-stream', fmt=1, version=ver, embChannels=EMB, hubertOutput='feat' if EMB == 768 else 'feat9',
                     srModel=sr, srOut=48000, f0=1, frames=100, outFrames=L, blockSec=L/100, tier='std' if L == 35 else 'b50', fromPth=1)
+        acts = {p['name'] for p in plan if p['kind'] == 'act'}
         for mm in (f, t):
+            compact_graph(mm, acts)
             del mm.metadata_props[:]; mm.metadata_props.append(onnx.StringStringEntryProto(key='micmask', value=json.dumps(meta)))
         onnx.save(f, f'{OUT}/{k}_f32.onnx'); onnx.save(t, f'{OUT}/{k}_qdq.onnx')
         for p in plan: p['r'] = p.get('r')

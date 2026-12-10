@@ -45,14 +45,21 @@ object PthConvert {
                 val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
                 val staged = java.nio.file.Files.createTempDirectory(dir.toPath(), ".pth-stage-").toFile()
                 try {
+                    // 两档只改变输出帧数，内置模板的权重与量化配方一致。
+                    var previousPlan: String? = null
+                    var w = emptyMap<String, FloatArray>()
                     for ((l, suffix) in listOf("L35", "L55").zip(PthInstall.suffixes)) {
                         val tier = if (l == "L35") tr("标准档") else tr("省电档")
-                        val plan = PthImport.parsePlan(File(work, "${base}_$l.plan").readText())
-                        val w = PthImport.weights(p, plan)
+                        val planText = File(work, "${base}_$l.plan").readText()
+                        val plan = PthImport.parsePlan(planText)
+                        if (planText != previousPlan) {
+                            w = PthImport.weights(p, plan)
+                            previousPlan = planText
+                        }
                         val dst = File(staged, vid + suffix)
                         val t0 = System.currentTimeMillis()
                         PthImport.build(env, plan, w, File(work, "${base}_${l}_f32.onnx"), File(work, "${base}_${l}_qdq.onnx"), cal, emb,
-                            File(work, "tmp_f32.onnx"), dst, threads) { s, _ -> progress("$tier · ${trStep(s)}") }
+                            File(work, "tmp_f32.onnx"), dst, l.removePrefix("L").toInt(), threads) { s, _ -> progress("$tier · ${trStep(s)}") }
                         L.i("pth 导入 → ${dst.name} ${dst.length() shr 20}MB，用时 ${System.currentTimeMillis() - t0}ms")
                     }
                     PthInstall.publish(dir, ModelStore.externalDir(ctx), staged, vid)
@@ -66,34 +73,23 @@ object PthConvert {
         s.startsWith("校准 ") -> tr("校准 {0}", s.removePrefix("校准 "))
         s.startsWith("拼装") -> tr("拼装模型")
         s == "量化" -> tr("量化")
+        s == "校验模型" -> tr("校验模型")
         else -> tr("完成")
     }
 }
 
 /** RVC .index → <音色>_stream_index.bin */
 object IndexConvert {
-    /** AI 页「高级」检索条数上限的取值：1 万（默认，与旧版一致）/ 3 万 / 全部 */
-    const val CAP_KEY = "ai_index_cap"
-    const val CAP_DEFAULT = 10000
-    val CAPS = intArrayOf(10000, 30000, Int.MAX_VALUE)
-    fun cap(ctx: Context): Int = Prefs.main(ctx).getInt(CAP_KEY, CAP_DEFAULT).let { if (it in CAPS) it else CAP_DEFAULT }
-
-    /** 保留向量 kept×d×4 最多占本进程 Java 堆上限的 40%；不压到 1 万以下（旧版默认值，原本就能跑） */
-    fun memBudget(): Long = (Runtime.getRuntime().maxMemory() * 0.4).toLong().coerceAtLeast(CAP_DEFAULT * 768L * 4)
-    /** 按内存估算 v2（768 维）最多能留多少条，给界面提示用 */
-    fun maxKeepV2(): Int = micmask.core.FaissImport.maxKeep(768, memBudget())
-
     fun run(ctx: Context, uri: Uri, vid: String): micmask.core.FaissImport.Info {
         val dir = ModelStore.internalDir(ctx).also { it.mkdirs() }
         val dst = File(dir, ModelStore.voiceFile(vid, ModelStore.LIVE_INDEX))
-        val cap = cap(ctx); val budget = memBudget()
         lateinit var inf: micmask.core.FaissImport.Info
         writeAtomic(dst) { tmp ->
-            inf = ctx.contentResolver.openInputStream(uri)!!.use { micmask.core.FaissImport.convert(it, tmp, cap = cap, maxBytes = budget) }
+            inf = ctx.contentResolver.openInputStream(uri)!!.use { micmask.core.FaissImport.convert(it, tmp) }
         }
-        L.i("index 导入 → ${dst.name}：原 ${inf.ntotal} 条，上限 ${if (cap == Int.MAX_VALUE) "全部" else cap}，保留 ${inf.kept} 条 × ${inf.d} 维，" +
-            "${inf.nlist} 簇→${inf.lists} 组，${dst.length() shr 20}MB；堆上限 ${Runtime.getRuntime().maxMemory() shr 20}MB，预算 ${budget shr 20}MB" +
-            if (inf.memCapped) "（按内存降到 ${inf.limit} 条）" else "")
+        // 模型目录优先查外部文件，重新导入成功后移除同名旧索引。
+        File(ModelStore.externalDir(ctx), dst.name).delete()
+        L.i("index 导入 → ${dst.name}：${inf.ntotal} 条 × ${inf.d} 维，${inf.nlist} 簇→${inf.lists} 组，${dst.length() shr 20}MB")
         return inf
     }
 

@@ -9,7 +9,7 @@ for j in glob.glob(f'{K}/*.json'):
         elif p['kind'] == 'act': L.append(f"A\t{p['name']}")
         elif p['kind'] == 'f32': L.append(f"F\t{p['name']}")
     open(j[:-5] + '.plan', 'w').write('\n'.join(L) + '\n')
-z = np.load('/workspace/work/micmask-repo/tools/calib.npz'); n = 8
+z = np.load(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'calib.npz')); n = 8
 with open(f'{K}/cal.bin', 'wb') as f:
     f.write(np.int32(n).tobytes())
     f.write(z['phone'][:n].astype('<f2').tobytes()); f.write(z['phone9'][:n].astype('<f2').tobytes())

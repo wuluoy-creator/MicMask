@@ -1,18 +1,20 @@
 """生成「手机导入 .pth」用的流式合成器模板：图结构 + 权重配方（recipe），不含任何模型权重。
 手机端解析 .pth 后按配方算出每个初始化器，按 protobuf 合并规则追加到模板字节后面即得完整 ONNX。"""
 import sys, os, json, math, torch, numpy as np, onnx
-sys.path.insert(0, '/workspace/work/rvcexp/rvc')
+from pathlib import Path
+RVC = Path("rvc").resolve()
+CALIB = Path(__file__).resolve().parent.parent / "calib.npz"
+sys.path.insert(0, str(RVC))
 from infer.module.models import SynthesizerTrnMs768NSFsid, SynthesizerTrnMs256NSFsid
-OUT = sys.argv[1] if len(sys.argv) > 1 else '/workspace/work/pthtpl/out'
-os.makedirs(OUT, exist_ok=True)
 T = 100
 def cfg_of(ver, sr):
-    d = json.load(open(f'/workspace/work/rvcexp/rvc/configs/{"v1" if (ver=="v1" or sr==40000) else "v2"}/{sr//1000}k.json'))
+    with (RVC / "configs" / ("v1" if (ver == "v1" or sr == 40000) else "v2") / f"{sr//1000}k.json").open() as f:
+        d = json.load(f)
     m, dt = d['model'], d['data']
     return [dt['filter_length']//2+1, d['train']['segment_size']//dt['hop_length'], m['inter_channels'], m['hidden_channels'], m['filter_channels'],
             m['n_heads'], m['n_layers'], m['kernel_size'], m['p_dropout'], m['resblock'], m['resblock_kernel_sizes'], m['resblock_dilation_sizes'],
             m['upsample_rates'], m['upsample_initial_channel'], m['upsample_kernel_sizes'], m['spk_embed_dim'], m['gin_channels'], dt['sampling_rate']]
-def build(ver, sr, L):
+def build(ver, sr, L, outdir):
     cfg = cfg_of(ver, sr); EMB = 768 if ver == 'v2' else 256
     Net = SynthesizerTrnMs768NSFsid if ver == 'v2' else SynthesizerTrnMs256NSFsid
     torch.manual_seed(1)
@@ -40,7 +42,7 @@ def build(ver, sr, L):
                 nn_ = o.shape[-1]; u = s.rs(o.view(1, 1, -1)); off = (UP*24-1)//2
                 o = u[..., off:off+nn_*UP:DN]
             return o.view(1, 1, -1)[..., :L*480]
-    w = W().eval(); f = f'{OUT}/_tmp.onnx'
+    w = W().eval(); f = f'{outdir}/_tmp.onnx'
     phone = torch.randn(1, T, EMB); pitch = torch.randint(1, 255, (1, T)); pitchf = torch.rand(1, T)*300+100
     with torch.no_grad():
         torch.onnx.export(w, (phone, pitch, pitchf), f, input_names=['phone', 'pitch', 'pitchf'], output_names=['audio'], opset_version=17, dynamo=False, do_constant_folding=False)
@@ -75,11 +77,13 @@ def build(ver, sr, L):
     used = {r['src'] for r in recipe}
     return m, recipe, cfg, EMB, sd, used
 if __name__ == '__main__':
+    OUT = sys.argv[1] if len(sys.argv) > 1 else 'kit'
+    os.makedirs(OUT, exist_ok=True)
     combos = [('v2', 48000), ('v2', 40000), ('v2', 32000), ('v1', 48000), ('v1', 40000), ('v1', 32000)]
     index = []
     for ver, sr in combos:
         for L in (35, 55):
-            m, recipe, cfg, EMB, sd, used = build(ver, sr, L)
+            m, recipe, cfg, EMB, sd, used = build(ver, sr, L, OUT)
             unused = [k for k in sd if not k.endswith(('weight_v',)) and (k[:-2] if k.endswith('weight_g') else k) not in used]
             meta = dict(format='micmask-stream', fmt=1, version=ver, embChannels=EMB, hubertOutput='feat' if EMB == 768 else 'feat9',
                         srModel=sr, srOut=48000, f0=1, frames=T, outFrames=L, blockSec=L/100, tier='std' if L == 35 else 'b50', fromPth=1)
@@ -95,7 +99,7 @@ def quant_template(ver, sr, L, outdir):
     from onnxruntime.quantization import quantize_static, CalibrationDataReader, QuantFormat, QuantType
     from onnxruntime.quantization.shape_inference import quant_pre_process
     from onnx import numpy_helper as nh
-    m, recipe, cfg, EMB, sd, used = build(ver, sr, L)
+    m, recipe, cfg, EMB, sd, used = build(ver, sr, L, outdir)
     # 先把权重按配方补回去，得到随机权重的完整 fp32 模型，再做与 convert_rvc.py 相同的预处理（但跳过图优化，避免把权重折进常量）
     import copy
     full = copy.deepcopy(m)
@@ -115,9 +119,11 @@ def quant_template(ver, sr, L, outdir):
     f32 = f'{outdir}/_f32.onnx'; onnx.save(full, f32)
     quant_pre_process(f32, f32+'.pre', skip_optimization=True, skip_symbolic_shape=True)
     pre = onnx.load(f32+'.pre')
-    z = np.load('/workspace/work/micmask-repo/tools/calib.npz')
-    ph = z['phone9'] if EMB == 256 else z['phone']
-    data = [dict(phone=ph[i:i+1].astype(np.float32), pitch=z['pitch'][i:i+1], pitchf=z['pitchf'][i:i+1]) for i in range(8)]
+    with np.load(CALIB) as z:
+        ph = (z['phone9'] if EMB == 256 else z['phone']).astype(np.float32)
+        pc = z['pitch'].astype(np.int64)
+        pf = z['pitchf'].astype(np.float32)
+    data = [dict(phone=ph[i:i+1], pitch=pc[i:i+1], pitchf=pf[i:i+1]) for i in range(8)]
     class R(CalibrationDataReader):
         def __init__(s): s.it = iter(data)
         def get_next(s): return next(s.it, None)

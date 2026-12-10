@@ -459,7 +459,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var compatErr: String? = null
     private var pthOk = 0
     private var idxOk = 0
-    /** 本次导入每个 .index 实际保留的条数，拼进导入完成提示 */
+    /** 本次导入每个 .index 的向量条数，拼进导入完成提示 */
     private val idxNotes = mutableListOf<String>()
     fun importModelFiles(uris: List<Uri>) {
         if (uris.isEmpty() || _state.value.importing) return
@@ -554,8 +554,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         _state.value = _state.value.copy(importName = tr("{0} · 转换检索索引", base))
                         runCatching { IndexConvert.run(ctx, u, v) }
                             .onSuccess { inf -> n++; idxOk++; _state.value = _state.value.copy(importDone = n)
-                                idxNotes += if (inf.memCapped) tr("{0} 保留 {1} / {2} 条（本机内存只够这么多）", base, inf.kept, inf.ntotal)
-                                    else tr("{0} 保留 {1} / {2} 条", base, inf.kept, inf.ntotal) }
+                                idxNotes += tr("{0} 已转换 {1} 条检索向量", base, inf.ntotal) }
                             .onFailure { L.e("index 导入 $base 失败", it); compatErr = listOfNotNull(compatErr, "$base：${it.message}").joinToString("；") }
                     }
                     n
@@ -1570,14 +1569,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         com.taocrypt.micmask.inject.MicInjector.tuneIdx = v
         clipEngine?.indexRate = v
     }
-    /** 导入 .index 时保留的检索条数上限：1 万（默认）/ 3 万 / 全部（Int.MAX_VALUE，按内存自动限制）；只影响之后的导入 */
-    fun indexCap(): Int = IndexConvert.cap(ctx)
-    fun setIndexCap(v: Int) {
-        val n = if (v in IndexConvert.CAPS) v else IndexConvert.CAP_DEFAULT
-        prefs.edit().putInt(IndexConvert.CAP_KEY, n).apply()
-        L.i("检索条数上限 → ${if (n == Int.MAX_VALUE) "全部（本机最多约 ${IndexConvert.maxKeepV2()} 条 v2）" else "$n"}，重新导入 .index 后生效")
-    }
-    fun indexCapMaxV2(): Int = IndexConvert.maxKeepV2()
     fun voiceHasIndex(): Boolean = ModelStore.currentVoice(ctx)?.let { ModelStore.hasIndex(ctx, it) } == true
     /** AI 实时高级参数；运行中会推给注入进程（档位/线程变了会重载模型，约停顿 1~3 秒） */
     fun setAiTune(tier: Int = _state.value.aiTier, gate: Float = _state.value.aiGate, feat: Int = _state.value.aiFeatTh, syn: Int = _state.value.aiSynTh) {
@@ -1712,7 +1703,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         // alpha.31：调度诊断几项回到「自动 + 按平台默认」（清掉键，默认跟着调度路径走）
         prefs.edit().remove("ai_sched").remove("ai_backlog").remove("ai_adpf_tight").remove("ai_npu_grey_neon").apply()
         syncSched()
-        setAiRms(0f); setAiFormant(0f); setAiPin(true); setAiMic(0); setIndexCap(IndexConvert.CAP_DEFAULT)
+        setAiRms(0f); setAiFormant(0f); setAiPin(true); setAiMic(0)
         prefs.edit().remove("ai_formant_algo").apply()
         com.taocrypt.micmask.inject.MicInjector.tuneFormantAlgo = LiveRvc.FORMANT_PSOLA
         clipEngine?.formantAlgo = LiveRvc.FORMANT_PSOLA

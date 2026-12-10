@@ -1,7 +1,9 @@
 """手机端算法的 Python 参考实现：pth + 模板 → 校准 → QDQ ONNX（字节拼接）"""
 import sys, json, numpy as np, torch, onnx, onnxruntime as ort
 from onnx import TensorProto
-exec(open('/workspace/work/pthtpl/sim.py').read())
+from pathlib import Path
+from sim import actq, qweight
+CALIB = Path(__file__).resolve().parent.parent / 'calib.npz'
 def run(pth, tpl, out, ncal=8):
     J = json.load(open(tpl + '.json')); w = torch.load(pth, map_location='cpu', weights_only=False)['weight']
     def calc(r):
@@ -25,7 +27,7 @@ def run(pth, tpl, out, ncal=8):
         m = onnx.ModelProto(); m.graph.output.append(onnx.ValueInfoProto(name=a)); buf += m.SerializeToString()
     so = ort.SessionOptions(); so.log_severity_level = 3
     s = ort.InferenceSession(buf, so); names = [o.name for o in s.get_outputs()]
-    z = np.load('/workspace/work/micmask-repo/tools/calib.npz'); ph = z['phone9'] if J['emb'] == 256 else z['phone']
+    z = np.load(CALIB); ph = z['phone9'] if J['emb'] == 256 else z['phone']
     mn = {}; mx = {}
     for i in range(ncal):
         o = s.run(None, dict(phone=ph[i:i+1].astype(np.float32), pitch=z['pitch'][i:i+1], pitchf=z['pitchf'][i:i+1]))
@@ -51,12 +53,15 @@ def run(pth, tpl, out, ncal=8):
 if __name__ == '__main__':
     pth, tpl, out = sys.argv[1:4]; run(pth, tpl, out, int(__import__("os").environ.get("NCAL","8")))
     so = ort.SessionOptions(); so.log_severity_level = 3
-    z = np.load('/workspace/work/micmask-repo/tools/calib.npz')
+    z = np.load(CALIB)
+    with open(tpl + '.json') as f:
+        emb = json.load(f)['emb']
+    ph = z['phone9'] if emb == 256 else z['phone']
     def spec(x):
         x = x.ravel(); fr = np.lib.stride_tricks.sliding_window_view(x, 1024)[::256] * np.hanning(1024)
         return np.log(np.abs(np.fft.rfft(fr, axis=1)) + 1e-4)
     def snr(ref, x): return float(np.abs(spec(ref) - spec(x)).mean())
     for i in (10, 20, 33, 40, 47, 52):
-        feed = dict(phone=z['phone'][i:i+1].astype(np.float32), pitch=z['pitch'][i:i+1], pitchf=z['pitchf'][i:i+1])
+        feed = dict(phone=ph[i:i+1].astype(np.float32), pitch=z['pitch'][i:i+1].astype(np.int64), pitchf=z['pitchf'][i:i+1].astype(np.float32))
         r = [ort.InferenceSession(f, so).run(None, feed)[0] for f in [out] + sys.argv[4:]]
         print(i, ['%.3f' % snr(r[-1], x) for x in r[:-1]])

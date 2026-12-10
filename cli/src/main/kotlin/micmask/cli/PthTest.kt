@@ -18,7 +18,7 @@ fun main(a: Array<String>) {
         val emb = if (inf.version == "v2") 768 else 256
         val cal = PthImport.readCal(File(kit, "cal.bin"), emb)
         PthImport.build(env, plan, w, File(kit, "${k}_f32.onnx"), File(kit, "${k}_qdq.onnx"), cal, emb,
-            File(a[3] + ".f32tmp"), File(a[3])) { s, f -> println("  $s ${(f * 100).toInt()}%") }
+            File(a[3] + ".f32tmp"), File(a[3]), k.substringAfterLast("_L").toInt()) { s, f -> println("  $s ${(f * 100).toInt()}%") }
         println("done in ${System.currentTimeMillis() - t0}ms size=${File(a[3]).length() shr 20}MB")
     }
 }
